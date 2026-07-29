@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::Mutex;
 
 /// A part within a stream (offset and size in file)
 #[derive(Debug, Clone)]
@@ -48,8 +49,8 @@ impl Stream {
 /// Archive for reading/writing AGC data
 pub struct Archive {
     input_mode: bool,
-    file: Option<File>,
-    reader: Option<BufReader<File>>,
+    reader: Option<Mutex<BufReader<File>>>,
+    data_end: u64,
     writer: Option<BufWriter<File>>,
     f_offset: u64,
     streams: Vec<Stream>,
@@ -65,8 +66,8 @@ impl Archive {
     pub fn new_reader() -> Self {
         Archive {
             input_mode: true,
-            file: None,
             reader: None,
+            data_end: 0,
             writer: None,
             f_offset: 0,
             streams: Vec::new(),
@@ -79,8 +80,8 @@ impl Archive {
     pub fn new_writer() -> Self {
         Archive {
             input_mode: false,
-            file: None,
             reader: None,
+            data_end: 0,
             writer: None,
             f_offset: 0,
             streams: Vec::new(),
@@ -93,15 +94,14 @@ impl Archive {
     pub fn open<P: AsRef<Path>>(&mut self, path: P) -> Result<()> {
         if self.input_mode {
             let file = File::open(path).context("Failed to open archive for reading")?;
-            self.reader = Some(BufReader::new(file.try_clone()?));
-            self.file = Some(file);
-            self.deserialize()?;
+            let mut reader = BufReader::new(file);
+            self.deserialize(&mut reader)?;
+            self.reader = Some(Mutex::new(reader));
         } else {
             let file = File::create(path).context("Failed to create archive for writing")?;
             // Use 4MB buffer to batch writes and minimize syscalls
             // Default 8KB buffer causes ~200 syscalls for typical archives
-            self.writer = Some(BufWriter::with_capacity(4 * 1024 * 1024, file.try_clone()?));
-            self.file = Some(file);
+            self.writer = Some(BufWriter::with_capacity(4 * 1024 * 1024, file));
         }
         self.f_offset = 0;
         Ok(())
@@ -118,7 +118,6 @@ impl Archive {
 
         self.reader = None;
         self.writer = None;
-        self.file = None;
         Ok(())
     }
 
@@ -277,47 +276,51 @@ impl Archive {
         let part = stream.parts[stream.cur_id].clone();
         stream.cur_id += 1;
 
-        self.read_part_data(&part)
+        self.read_part_data(&part).map(Some)
     }
 
     /// Get a specific part by ID from a stream (random access)
-    pub fn get_part_by_id(&mut self, stream_id: usize, part_id: usize) -> Result<(Vec<u8>, u64)> {
-        if stream_id >= self.streams.len() {
-            anyhow::bail!("Invalid stream ID: {stream_id}");
-        }
-
-        let stream = &self.streams[stream_id];
-        if part_id >= stream.parts.len() {
-            anyhow::bail!("Invalid part ID: {part_id}");
-        }
-
-        let part = stream.parts[part_id].clone();
-        self.read_part_data(&part)
-            .map(|opt| opt.expect("Part should exist"))
+    pub fn get_part_by_id(&self, stream_id: usize, part_id: usize) -> Result<(Vec<u8>, u64)> {
+        let stream = self
+            .streams
+            .get(stream_id)
+            .with_context(|| format!("Invalid stream ID: {stream_id}"))?;
+        let part = stream
+            .parts
+            .get(part_id)
+            .with_context(|| format!("Invalid part ID: {part_id}"))?;
+        self.read_part_data(part)
     }
 
-    /// Read part data from file
-    fn read_part_data(&mut self, part: &Part) -> Result<Option<(Vec<u8>, u64)>> {
+    fn read_part_data(&self, part: &Part) -> Result<(Vec<u8>, u64)> {
         if part.size == 0 {
-            return Ok(Some((Vec::new(), 0)));
+            return Ok((Vec::new(), 0));
         }
 
-        let reader = self
+        let mut reader = self
             .reader
-            .as_mut()
-            .context("Archive not open for reading")?;
+            .as_ref()
+            .context("Archive not open for reading")?
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Archive reader lock is poisoned"))?;
 
-        // Seek to part offset
+        // Read the metadata and payload together under the same seek lock.
+        let available = self
+            .data_end
+            .checked_sub(part.offset)
+            .context("Part offset is past the archive data")?;
+        anyhow::ensure!(part.size < available, "Part extends past the archive data");
         reader.seek(SeekFrom::Start(part.offset))?;
+        let mut part_reader = (&mut *reader).take(available);
+        let (metadata, _) = read_varint(&mut part_reader)?;
+        anyhow::ensure!(
+            part.size <= part_reader.limit(),
+            "Part extends past the archive data"
+        );
 
-        // Read metadata
-        let (metadata, _) = read_varint(reader)?;
-
-        // Read data (part.size is the data size, not including metadata)
-        let mut data = vec![0u8; part.size as usize];
-        reader.read_exact(&mut data)?;
-
-        Ok(Some((data, metadata)))
+        let mut data = vec![0u8; usize::try_from(part.size).context("Part size is too large")?];
+        part_reader.read_exact(&mut data)?;
+        Ok((data, metadata))
     }
 
     /// Serialize footer to file (write mode)
@@ -366,24 +369,22 @@ impl Archive {
     }
 
     /// Deserialize footer from file (read mode)
-    fn deserialize(&mut self) -> Result<()> {
-        let file = self.file.as_mut().context("Archive not open")?;
-
-        // Get file size
-        let file_size = file.metadata()?.len();
-
-        // Read footer size (last 8 bytes)
-        file.seek(SeekFrom::End(-8))?;
+    fn deserialize(&mut self, reader: &mut BufReader<File>) -> Result<()> {
+        let file_size = reader.get_ref().metadata()?.len();
+        let size_offset = file_size
+            .checked_sub(8)
+            .context("Archive is missing its footer size")?;
+        reader.seek(SeekFrom::Start(size_offset))?;
         let mut footer_size_bytes = [0u8; 8];
-        file.read_exact(&mut footer_size_bytes)?;
+        reader.read_exact(&mut footer_size_bytes)?;
         let footer_size = u64::from_le_bytes(footer_size_bytes);
-
-        // Seek to start of footer
-        file.seek(SeekFrom::Start(file_size - 8 - footer_size))?;
-
-        // Read footer into buffer
-        let mut footer = vec![0u8; footer_size as usize];
-        file.read_exact(&mut footer)?;
+        let footer_offset = size_offset
+            .checked_sub(footer_size)
+            .context("Archive footer extends past the start of the file")?;
+        reader.seek(SeekFrom::Start(footer_offset))?;
+        let mut footer =
+            vec![0u8; usize::try_from(footer_size).context("Archive footer is too large")?];
+        reader.read_exact(&mut footer)?;
 
         // Parse footer
         let mut cursor = std::io::Cursor::new(&footer);
@@ -391,8 +392,8 @@ impl Archive {
         // Read number of streams
         let (num_streams, _) = read_varint(&mut cursor)?;
 
-        self.streams.clear();
-        self.stream_map.clear();
+        let mut streams = Vec::new();
+        let mut stream_map = HashMap::new();
 
         for i in 0..num_streams {
             // Read stream name (null-terminated)
@@ -426,16 +427,13 @@ impl Archive {
             // Reset cur_id for reading
             stream.cur_id = 0;
 
-            self.streams.push(stream);
-            self.stream_map.insert(stream_name, i as usize);
+            streams.push(stream);
+            stream_map.insert(stream_name, i as usize);
         }
 
-        // Seek back to beginning for reading parts
-        file.seek(SeekFrom::Start(0))?;
-        if let Some(ref mut reader) = self.reader {
-            reader.seek(SeekFrom::Start(0))?;
-        }
-
+        self.streams = streams;
+        self.stream_map = stream_map;
+        self.data_end = footer_offset;
         Ok(())
     }
 }
@@ -450,6 +448,29 @@ impl Drop for Archive {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn test_rejects_truncated_footer_and_invalid_part_offset() {
+        let path = "test_invalid_archive.agc";
+        let mut archive = Archive::new_reader();
+        fs::write(path, []).unwrap();
+        assert!(archive.open(path).is_err());
+        fs::write(path, 1u64.to_le_bytes()).unwrap();
+        assert!(archive.open(path).is_err());
+
+        let mut footer = Vec::new();
+        write_varint(&mut footer, 1).unwrap(); // One stream
+        footer.extend_from_slice(b"stream\0");
+        for value in [1, 1, 1024, 1] {
+            write_varint(&mut footer, value).unwrap(); // Part count, raw size, offset, part size
+        }
+        footer.extend_from_slice(&(footer.len() as u64).to_le_bytes());
+        fs::write(path, footer).unwrap();
+        archive.open(path).unwrap();
+        assert!(archive.get_part_by_id(0, 0).is_err());
+        archive.close().unwrap();
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn test_archive_write_read() {
