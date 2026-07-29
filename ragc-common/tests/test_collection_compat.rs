@@ -31,7 +31,7 @@ fn test_read_cpp_simple_collection() {
 
     // Load contig batch
     collection
-        .load_contig_batch(&mut archive, 0)
+        .load_contig_batch(&archive, 0)
         .expect("Failed to load contig batch");
 
     // Check sample1 contigs
@@ -107,7 +107,7 @@ fn test_read_cpp_collection_segments() {
 
     // Load contig batch
     collection
-        .load_contig_batch(&mut archive, 0)
+        .load_contig_batch(&archive, 0)
         .expect("Failed to load contig batch");
 
     // Get segment descriptors

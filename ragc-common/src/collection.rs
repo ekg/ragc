@@ -260,6 +260,7 @@ pub fn zigzag_decode(x_val: u64, x_prev: u64) -> u64 {
 }
 
 /// Collection V3 - manages metadata for AGC archives
+#[derive(Clone)]
 pub struct CollectionV3 {
     sample_desc: Vec<SampleDesc>,
     sample_ids: HashMap<String, usize>,
@@ -1085,7 +1086,7 @@ impl CollectionV3 {
 
     /// Load a batch of contigs (names + details)
     #[allow(clippy::needless_range_loop)]
-    pub fn load_contig_batch(&mut self, archive: &mut Archive, id_batch: usize) -> Result<()> {
+    pub fn load_contig_batch(&mut self, archive: &Archive, id_batch: usize) -> Result<()> {
         // Use cumulative samples_loaded counter, NOT id_batch * batch_size
         // C++ AGC creates batches of ~50 samples, but batch_size defaults to 1M which is wrong
         let i_sample = self.samples_loaded;
