@@ -69,12 +69,7 @@ impl LZDiff {
     pub fn prepare(&mut self, reference: &Contig) {
         let debug_lz = crate::env_cache::debug_lz_enabled();
 
-        self.reference = reference.clone();
-        self.reference_len = reference.len(); // Store original length before padding
-                                              // Add padding for key_len
-        self.reference
-            .resize(self.reference.len() + self.key_len as usize, 31);
-
+        self.prepare_decode(reference);
         self.build_index_lp();
 
         if debug_lz {
@@ -94,6 +89,16 @@ impl LZDiff {
                 100.0 * filled as f64 / self.ht_lp.len() as f64
             );
         }
+    }
+
+    /// Prepare the decoder with a reference sequence, which skips the hash table
+    pub(crate) fn prepare_decode(&mut self, reference: &[u8]) {
+        self.reference_len = reference.len();
+        let padded_len = self.reference_len + self.key_len as usize;
+        self.reference.clear();
+        self.reference.reserve(padded_len);
+        self.reference.extend_from_slice(reference);
+        self.reference.resize(padded_len, 31);
     }
 
     /// Build linear-probing hash table (exactly like C++ CLZDiffBase::make_index32)
