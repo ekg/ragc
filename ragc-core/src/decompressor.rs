@@ -15,7 +15,7 @@ use ragc_common::{
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Configuration for the decompressor
 #[derive(Debug, Clone)]
@@ -31,30 +31,8 @@ impl Default for DecompressorConfig {
 
 /// AGC Decompressor
 ///
-/// Provides thread-safe read access to AGC archives.
-/// For concurrent access, use `clone_for_thread()` to create independent readers.
-///
-/// # Thread Safety
-/// - `Decompressor` is NOT `Sync` - cannot be shared between threads
-/// - Use `clone_for_thread()` to create independent readers (cheap - shares archive data)
-/// - Each clone can be used from a separate thread independently
-///
-/// # Example
-/// ```no_run
-/// use ragc_core::{Decompressor, DecompressorConfig};
-/// use std::thread;
-///
-/// let dec = Decompressor::open("data.agc", DecompressorConfig::default())?;
-/// let samples = dec.list_samples();
-///
-/// let handles: Vec<_> = samples.into_iter().map(|sample_name| {
-///     let mut thread_dec = dec.clone_for_thread().unwrap();
-///     thread::spawn(move || {
-///         thread_dec.get_sample(&sample_name)
-///     })
-/// }).collect();
-/// # Ok::<(), anyhow::Error>(())
-/// ```
+/// Share a decompressor between threads to extract samples or contigs concurrently.
+/// Contig metadata and cached references are shared across those calls.
 pub struct Decompressor {
     config: DecompressorConfig,
     archive: Archive,
@@ -62,7 +40,7 @@ pub struct Decompressor {
     loaded_collection: Mutex<Option<Arc<CollectionV3>>>,
 
     // Cached segment data (group_id -> reference segment)
-    segment_cache: HashMap<u32, Contig>,
+    segment_cache: RwLock<HashMap<u32, Arc<Contig>>>,
 
     // Archive parameters
     _segment_size: u32,
@@ -111,7 +89,7 @@ impl Decompressor {
             archive,
             collection,
             loaded_collection: Mutex::new(None),
-            segment_cache: HashMap::new(),
+            segment_cache: RwLock::new(HashMap::new()),
             _segment_size: segment_size,
             kmer_length,
             min_match_len,
@@ -361,7 +339,7 @@ impl Decompressor {
     }
 
     /// Extract a specific contig from a sample
-    pub fn get_contig(&mut self, sample_name: &str, contig_name: &str) -> Result<Contig> {
+    pub fn get_contig(&self, sample_name: &str, contig_name: &str) -> Result<Contig> {
         // Get contig segment descriptors
         let segments = self
             .collection_with_contigs()?
@@ -403,43 +381,67 @@ impl Decompressor {
         self.get_segment(desc)
     }
 
-    /// Public: get the reference segment for a group (loads and caches if needed)
+    /// Get the reference segment for a group (loads and caches it if needed)
     pub fn get_reference_segment(&mut self, group_id: u32) -> Result<Contig> {
-        if let Some(ref_data) = self.segment_cache.get(&group_id) {
-            return Ok(ref_data.clone());
+        Ok(self.reference_segment(group_id)?.as_ref().clone())
+    }
+
+    fn reference_segment(&self, group_id: u32) -> Result<Arc<Contig>> {
+        if let Some(reference) = self
+            .segment_cache
+            .read()
+            .map_err(|_| anyhow!("Reference cache lock is poisoned"))?
+            .get(&group_id)
+        {
+            return Ok(Arc::clone(reference));
         }
 
-        let archive_version = ragc_common::AGC_FILE_MAJOR * 1000 + ragc_common::AGC_FILE_MINOR;
-        let ref_stream_name = stream_ref_name(archive_version, group_id);
+        let archive_version = AGC_FILE_MAJOR * 1000 + AGC_FILE_MINOR;
+        let stream_name = stream_ref_name(archive_version, group_id);
         let stream_id = self
             .archive
-            .get_stream_id(&ref_stream_name)
-            .ok_or_else(|| anyhow!("Reference stream not found: {}", ref_stream_name))?;
-
+            .get_stream_id(&stream_name)
+            .ok_or_else(|| anyhow!("Reference stream not found: {stream_name}"))?;
         let (mut data, metadata) = self.archive.get_part_by_id(stream_id, 0)?;
-        // Decompress if needed; metadata holds original length for packed format
-        let decompressed = if data.is_empty() {
-            Vec::new()
-        } else if data.last() == Some(&0) {
-            // Plain ZSTD stream with marker 0
-            data.pop();
-            decompress_segment_with_marker(&data, 0)?
+        let mut reference = if metadata == 0 {
+            data
         } else {
-            // Tuple-packed with marker 1
-            let marker = data.pop().unwrap();
+            let marker = data
+                .pop()
+                .ok_or_else(|| anyhow!("Empty compressed reference data"))?;
             decompress_segment_with_marker(&data, marker)?
         };
 
-        // Unpack 2-bit encoded reference to 1-byte bases if needed
-        // decompress_segment_with_marker returns bytes in the stored format for references
-        // Our helper already returns decompressed raw bytes for references
-        let reference = decompressed;
-        self.segment_cache.insert(group_id, reference.clone());
-        Ok(reference)
+        // Use the original length of the reference from the archive, since the
+        // segment being decoded can have a different length.
+        let expected_len = if metadata == 0 {
+            reference.len()
+        } else {
+            metadata as usize
+        };
+        let is_packed =
+            reference.len() * 4 >= expected_len && reference.len() * 4 < expected_len + 8;
+        if is_packed {
+            reference = Self::unpack_2bit(&reference, expected_len);
+        }
+        if self.config.verbosity > 1 {
+            eprintln!(
+                "Loaded reference for group {group_id}: length={}, packed={is_packed}",
+                reference.len()
+            );
+        }
+
+        let mut cache = self
+            .segment_cache
+            .write()
+            .map_err(|_| anyhow!("Reference cache lock is poisoned"))?;
+        Ok(Arc::clone(
+            cache.entry(group_id).or_insert_with(|| Arc::new(reference)),
+        ))
     }
 
     /// Extract all contigs from a sample
-    pub fn get_sample(&mut self, sample_name: &str) -> Result<Vec<(String, Contig)>> {
+    pub fn get_sample(&self, sample_name: &str) -> Result<Vec<(String, Contig)>> {
         let sample_desc = self
             .collection_with_contigs()?
             .get_sample_desc(sample_name)
@@ -503,7 +505,7 @@ impl Decompressor {
     }
 
     /// Reconstruct a contig from its segment descriptors
-    fn reconstruct_contig(&mut self, segments: &[SegmentDesc]) -> Result<Contig> {
+    fn reconstruct_contig(&self, segments: &[SegmentDesc]) -> Result<Contig> {
         let mut contig = Contig::new();
         #[cfg(feature = "verbose_debug")]
         let should_debug = crate::env_cache::debug_reconstruct() && segments.len() > 1;
@@ -622,7 +624,7 @@ impl Decompressor {
     /// Two-stream architecture:
     /// - Raw groups (0-15): All segments in delta stream
     /// - LZ groups (16+): Reference in ref stream (part 0), LZ-encoded segments in delta stream
-    fn get_segment(&mut self, desc: &SegmentDesc) -> Result<Contig> {
+    fn get_segment(&self, desc: &SegmentDesc) -> Result<Contig> {
         const PACK_CARDINALITY: usize = 50; // C++ default
         const NO_RAW_GROUPS: u32 = 16;
 
@@ -639,82 +641,9 @@ impl Decompressor {
         if desc.group_id >= NO_RAW_GROUPS {
             // LZ group: two-stream architecture
 
-            // First, ensure we have the reference loaded
-            if !self.segment_cache.contains_key(&desc.group_id) {
-                // Load reference from ref stream (part 0)
-                let ref_stream_name = stream_ref_name(archive_version, desc.group_id);
-                let ref_stream_id = self
-                    .archive
-                    .get_stream_id(&ref_stream_name)
-                    .ok_or_else(|| anyhow!("Reference stream not found: {ref_stream_name}"))?;
-
-                let (mut ref_data, ref_metadata) = self.archive.get_part_by_id(ref_stream_id, 0)?;
-
-                // Decompress if needed
-                let mut decompressed_ref = if ref_metadata == 0 {
-                    ref_data
-                } else {
-                    if ref_data.is_empty() {
-                        anyhow::bail!("Empty compressed reference data");
-                    }
-                    let marker = ref_data.pop().unwrap();
-                    decompress_segment_with_marker(&ref_data, marker)?
-                };
-
-                // Check if data is in 2-bit packed format (C++ AGC compatibility)
-                // If decompressed length is ~1/4 of raw_length, it's packed
-                // Allow small tolerance for rounding (last byte can encode 1-4 bases)
-                //
-                // CRITICAL: Use ref_metadata (original reference size) NOT desc.raw_length (requested segment size)
-                // When ref_metadata != 0, it contains the original uncompressed size of the REFERENCE.
-                // desc.raw_length is the size of the segment being requested, which may differ from the reference.
-                let expected_ref_len = if ref_metadata != 0 {
-                    ref_metadata as usize
-                } else {
-                    // If ref_metadata == 0, the reference was stored uncompressed, so use actual size
-                    decompressed_ref.len()
-                };
-
-                let is_packed = decompressed_ref.len() * 4 >= expected_ref_len
-                    && decompressed_ref.len() * 4 < expected_ref_len + 8;
-
-                if self.config.verbosity > 2 {
-                    eprintln!(
-                        "  DEBUG: decompressed_len={}, expected_ref_len={}, decompressed*4={}, is_packed={}",
-                        decompressed_ref.len(),
-                        expected_ref_len,
-                        decompressed_ref.len() * 4,
-                        is_packed
-                    );
-                }
-
-                if is_packed {
-                    // Unpack from 2-bit format to 1-byte-per-base format
-                    decompressed_ref = Self::unpack_2bit(&decompressed_ref, expected_ref_len);
-
-                    if self.config.verbosity > 1 {
-                        eprintln!(
-                            "Loaded & unpacked reference for group {}: length={} (was {} bytes packed)",
-                            desc.group_id,
-                            decompressed_ref.len(),
-                            decompressed_ref.len() / 4
-                        );
-                    }
-                } else if self.config.verbosity > 1 {
-                    eprintln!(
-                        "Loaded reference for group {}: length={} (already unpacked)",
-                        desc.group_id,
-                        decompressed_ref.len()
-                    );
-                }
-
-                // Cache the reference
-                self.segment_cache.insert(desc.group_id, decompressed_ref);
-            }
-
-            // If this IS the reference (in_group_id == 0), return it directly
+            let reference = self.reference_segment(desc.group_id)?;
             if desc.in_group_id == 0 {
-                return Ok(self.segment_cache.get(&desc.group_id).unwrap().clone());
+                return Ok(reference.as_ref().clone());
             }
 
             // Otherwise, load LZ-encoded segment from delta stream
@@ -771,19 +700,11 @@ impl Decompressor {
                 eprintln!("Unpacked LZ-encoded segment: length={}", lz_encoded.len());
             }
 
-            // Decode using reference
-            let reference = self
-                .segment_cache
-                .get(&desc.group_id)
-                .ok_or_else(|| anyhow!("Reference not loaded for group {}", desc.group_id))?;
-
-            let mut lz_diff = LZDiff::new(self.min_match_len);
-            lz_diff.prepare_decode(reference);
-
-            // Handle empty encoding (segment equals reference)
             let decoded = if lz_encoded.is_empty() {
-                reference.clone()
+                reference.as_ref().clone()
             } else {
+                let mut lz_diff = LZDiff::new(self.min_match_len);
+                lz_diff.prepare_decode(&reference);
                 lz_diff.decode(&lz_encoded)
             };
 
@@ -923,7 +844,7 @@ impl Decompressor {
     /// Clone this decompressor for use in another thread
     ///
     /// This creates an independent reader that can be used from a different thread.
-    /// The clone is lightweight as it shares the archive data structure.
+    /// The clone reopens the archive and loads its own metadata and references.
     ///
     /// # Thread Safety
     /// Each clone is fully independent and can be used from a separate thread.
@@ -939,7 +860,7 @@ impl Decompressor {
     ///
     /// // Spawn threads to extract samples in parallel
     /// let handles: Vec<_> = samples.into_iter().map(|sample_name| {
-    ///     let mut thread_dec = dec.clone_for_thread().unwrap();
+    ///     let thread_dec = dec.clone_for_thread().unwrap();
     ///     thread::spawn(move || {
     ///         thread_dec.get_sample(&sample_name)
     ///     })
@@ -953,8 +874,6 @@ impl Decompressor {
     /// # Ok::<(), anyhow::Error>(())
     /// ```
     pub fn clone_for_thread(&self) -> Result<Self> {
-        // Re-open the archive (cheap - just re-reads metadata)
-        // Archive data is memory-mapped or cached by the OS
         Self::open(&self.archive_path, self.config.clone())
     }
 
