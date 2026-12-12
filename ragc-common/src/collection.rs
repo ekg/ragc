@@ -286,6 +286,14 @@ pub struct CollectionV3 {
 
     // For in_group_id delta encoding
     in_group_ids: Vec<i32>,
+
+    /// Whether segment details (group_id, in_group_id, etc.) have been loaded.
+    /// False after names-only loading; true after full load_contig_batch().
+    details_loaded: bool,
+
+    /// Read from an archive of format 2 (C++ AGC 2.x), whose whole collection `load_v2` reads at
+    /// once, so no contig batch is left to load.
+    whole_v2: bool,
 }
 
 impl Default for CollectionV3 {
@@ -311,6 +319,8 @@ impl CollectionV3 {
             no_samples_in_last_batch: 0,
             samples_loaded: 0,
             in_group_ids: Vec::new(),
+            details_loaded: false,
+            whole_v2: false,
         }
     }
 
@@ -448,8 +458,11 @@ impl CollectionV3 {
             .map(|&id| self.sample_desc[id].contigs.len())
     }
 
-    /// Get number of contig batches from archive
+    /// Get number of contig batches from archive (0 for a format 2 archive, read whole by `load_v2`)
     pub fn get_no_contig_batches(&self, archive: &Archive) -> Result<usize> {
+        if self.whole_v2 {
+            return Ok(0);
+        }
         let contig_stream_id = self
             .collection_contigs_id
             .context("collection-contigs stream not found")?;
@@ -1151,7 +1164,139 @@ impl CollectionV3 {
 
         // Update cumulative counter for next batch
         self.samples_loaded += self.no_samples_in_last_batch;
+        self.details_loaded = true;
 
+        Ok(())
+    }
+
+    /// Load only contig names from a batch, skipping segment details.
+    /// This is much faster than `load_contig_batch()` because it avoids
+    /// decompressing the 5 ZSTD sub-streams in `collection-details`.
+    pub fn load_contig_names_batch(&mut self, archive: &mut Archive, id_batch: usize) -> Result<()> {
+        let i_sample = self.samples_loaded;
+
+        let contig_stream_id = self
+            .collection_contigs_id
+            .context("collection-contigs stream not found")?;
+
+        let (v_tmp_names, raw_size_names) = archive.get_part_by_id(contig_stream_id, id_batch)?;
+        let v_data_names =
+            zstd::decode_all(&v_tmp_names[..]).context("Failed to decompress contig names")?;
+
+        if v_data_names.len() != raw_size_names as usize {
+            anyhow::bail!(
+                "Decompressed size mismatch for contig names: expected {}, got {}",
+                raw_size_names,
+                v_data_names.len()
+            );
+        }
+
+        self.deserialize_contig_names(&v_data_names, i_sample)?;
+
+        // Update cumulative counter for next batch
+        self.samples_loaded += self.no_samples_in_last_batch;
+
+        Ok(())
+    }
+
+    /// Whether segment details have been loaded (vs names-only).
+    pub fn are_details_loaded(&self) -> bool {
+        self.details_loaded
+    }
+
+    /// Reset the samples_loaded counter so batches can be re-loaded.
+    /// Also invalidates `details_loaded`, because a subsequent names-only reload
+    /// calls `deserialize_contig_names` which clears `contigs[]` (wiping any
+    /// previously-loaded segment descriptors). Full-load paths immediately set
+    /// `details_loaded = true` again at the end of `load_contig_batch`.
+    pub fn reset_samples_loaded(&mut self) {
+        self.samples_loaded = 0;
+        self.details_loaded = self.whole_v2;
+    }
+
+    /// Read the whole collection of an archive of format 2 (C++ AGC 2.x, `CCollection_V2`):
+    /// `collection-main` holds the details batch size, then per sample its name and per contig its
+    /// name and number of segments; each `collection-details` part is one ZSTD batch of samples
+    /// with, for all their contigs in turn, the group IDs, the in-group IDs, the raw lengths
+    /// (the first three zigzag-coded against the previous segment of the contig) and the orientations.
+    pub fn load_v2(&mut self, archive: &mut Archive) -> Result<()> {
+        let part = |archive: &mut Archive, name: &str, i: usize| -> Result<Vec<u8>> {
+            let id = archive
+                .get_stream_id(name)
+                .with_context(|| format!("{name} stream not found in archive of format 2"))?;
+            let (data, raw_size) = archive.get_part_by_id(id, i)?;
+            let data = zstd::decode_all(&data[..])
+                .with_context(|| format!("Failed to decompress {name} part {i}"))?;
+            if data.len() != raw_size as usize {
+                anyhow::bail!(
+                    "{name} part {i}: decompressed {} bytes, expected {raw_size}",
+                    data.len()
+                );
+            }
+            Ok(data)
+        };
+        let main = part(archive, "collection-main", 0)?;
+        let mut ptr = main.as_slice();
+        let batch_size = CollectionVarInt::decode(&mut ptr)? as usize;
+        let no_samples = CollectionVarInt::decode(&mut ptr)? as usize;
+        if batch_size == 0 && no_samples > 0 {
+            anyhow::bail!("collection-main has a details batch size of 0");
+        }
+        self.sample_desc.clear();
+        self.sample_ids.clear();
+        for i in 0..no_samples {
+            let mut sample = SampleDesc::new(CollectionVarInt::decode_string(&mut ptr)?);
+            for _ in 0..CollectionVarInt::decode(&mut ptr)? {
+                let mut contig = ContigDesc::new(CollectionVarInt::decode_string(&mut ptr)?);
+                let no_seg = CollectionVarInt::decode(&mut ptr)? as usize;
+                contig.segments = vec![SegmentDesc::empty(); no_seg];
+                sample.contigs.push(contig);
+            }
+            self.sample_ids.insert(sample.name.clone(), i);
+            self.sample_desc.push(sample);
+        }
+        let details_id = archive
+            .get_stream_id("collection-details")
+            .context("collection-details stream not found in archive of format 2")?;
+        let no_batches = no_samples.div_ceil(batch_size.max(1));
+        if archive.get_num_parts(details_id) != no_batches {
+            anyhow::bail!(
+                "collection-details has {} parts, expected {no_batches} for {no_samples} samples in batches of {batch_size}",
+                archive.get_num_parts(details_id)
+            );
+        }
+        for b in 0..no_batches {
+            let details = part(archive, "collection-details", b)?;
+            let mut ptr = details.as_slice();
+            let samples = b * batch_size..((b + 1) * batch_size).min(no_samples);
+            for field in 0..4 {
+                for sample in &mut self.sample_desc[samples.clone()] {
+                    for contig in &mut sample.contigs {
+                        let mut prev = 0u64;
+                        for seg in &mut contig.segments {
+                            let e = CollectionVarInt::decode(&mut ptr)? as u64;
+                            let v = if field < 3 { zigzag_decode(e, prev) } else { e };
+                            prev = v;
+                            match field {
+                                0 => seg.group_id = v as u32,
+                                1 => seg.in_group_id = v as u32,
+                                2 => seg.raw_length = v as u32,
+                                _ => seg.is_rev_comp = v != 0,
+                            }
+                        }
+                    }
+                }
+            }
+            if !ptr.is_empty() {
+                anyhow::bail!(
+                    "collection-details part {b} has {} bytes left after its samples",
+                    ptr.len()
+                );
+            }
+        }
+        self.samples_loaded = no_samples;
+        self.details_loaded = true;
+        self.whole_v2 = true;
         Ok(())
     }
 

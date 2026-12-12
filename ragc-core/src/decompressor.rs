@@ -9,12 +9,22 @@ use crate::{
 
 use anyhow::{anyhow, Context, Result};
 use ragc_common::{
-    stream_delta_name, stream_ref_name, Archive, CollectionV3, Contig, SegmentDesc, AGC_FILE_MAJOR,
-    AGC_FILE_MINOR, CONTIG_SEPARATOR,
+    stream_delta_name, stream_ref_name, Archive, CollectionV3, Contig, SegmentDesc,
+    CONTIG_SEPARATOR,
 };
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
+
+/// Segment cache cap (RAGC_CACHE_SIZE, default 32). Bounds memory growth
+/// from reference-segment caching during BFS-style scans.
+fn cache_capacity() -> usize {
+    std::env::var("RAGC_CACHE_SIZE")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(32)
+}
 
 /// Configuration for the decompressor
 #[derive(Debug, Clone)]
@@ -59,8 +69,9 @@ pub struct Decompressor {
     archive: Archive,
     collection: CollectionV3,
 
-    // Cached segment data (group_id -> reference segment)
+    // Bounded reference segment cache (group_id -> reference segment).
     segment_cache: HashMap<u32, Contig>,
+    cache_cap: usize,
 
     // Archive parameters
     _segment_size: u32,
@@ -69,6 +80,9 @@ pub struct Decompressor {
 
     // Archive path for cloning
     archive_path: String,
+
+    // Archive format version, major * 1000 + minor (2000 for C++ AGC 2.x, 3000 for AGC 3.x and ragc)
+    archive_version: u32,
 }
 
 impl Decompressor {
@@ -81,6 +95,15 @@ impl Decompressor {
 
         let mut collection = CollectionV3::new();
 
+        let archive_version = Self::load_archive_version(&mut archive)?;
+        if !(2000..4000).contains(&archive_version) {
+            anyhow::bail!(
+                "AGC archive format {}.{} is not supported: ragc reads formats 2 and 3",
+                archive_version / 1000,
+                archive_version % 1000
+            );
+        }
+
         // Load segment_size, kmer_length, and min_match_len from params stream
         let (segment_size, kmer_length, min_match_len) = Self::load_params(&mut archive)?;
 
@@ -92,8 +115,12 @@ impl Decompressor {
         collection.set_config(segment_size, kmer_length, None);
 
         // Load collection metadata
-        collection.prepare_for_decompression(&archive)?;
-        collection.load_batch_sample_names(&mut archive)?;
+        if archive_version < 3000 {
+            collection.load_v2(&mut archive)?;
+        } else {
+            collection.prepare_for_decompression(&archive)?;
+            collection.load_batch_sample_names(&mut archive)?;
+        }
 
         if config.verbosity > 0 {
             eprintln!(
@@ -104,16 +131,43 @@ impl Decompressor {
             eprintln!("Sample names: {samples:?}");
         }
 
+        let cache_cap = cache_capacity();
         Ok(Decompressor {
             config,
             archive,
             collection,
-            segment_cache: HashMap::new(),
+            segment_cache: HashMap::with_capacity(cache_cap),
+            cache_cap,
             _segment_size: segment_size,
             kmer_length,
             min_match_len,
             archive_path: archive_path.to_string(),
+            archive_version,
         })
+    }
+
+    /// Archive format version from the `file_type_info` stream: NUL-terminated key and value
+    /// pairs, as many as the part's metadata says, with `file_version_major` and `file_version_minor`.
+    fn load_archive_version(archive: &mut Archive) -> Result<u32> {
+        let stream_id = archive
+            .get_stream_id("file_type_info")
+            .ok_or_else(|| anyhow!("file_type_info stream not found in archive"))?;
+        let (data, n_items) = archive.get_part_by_id(stream_id, 0)?;
+        let mut fields = data.split(|&b| b == 0).map(String::from_utf8_lossy);
+        let mut info = HashMap::new();
+        for _ in 0..n_items {
+            match (fields.next(), fields.next()) {
+                (Some(key), Some(value)) => info.insert(key.to_string(), value.to_string()),
+                _ => anyhow::bail!("file_type_info has fewer than its {n_items} key-value pairs"),
+            };
+        }
+        let number = |key: &str| -> Result<u32> {
+            info.get(key)
+                .ok_or_else(|| anyhow!("file_type_info has no {key}"))?
+                .parse::<u32>()
+                .with_context(|| format!("file_type_info {key} is not a number"))
+        };
+        Ok(number("file_version_major")? * 1000 + number("file_version_minor")?)
     }
 
     /// Load archive parameters from the params stream
@@ -228,6 +282,32 @@ impl Decompressor {
         result.ok_or_else(|| anyhow!("Sample not found: {sample_name}"))
     }
 
+    /// Get list of contigs for a sample, loading only names (not segment details).
+    /// Much faster than `list_contigs()` because it skips decompressing segment descriptors.
+    pub fn list_contigs_names_only(&mut self, sample_name: &str) -> Result<Vec<String>> {
+        // Load ALL contig name batches if sample not found
+        if self
+            .collection
+            .get_no_contigs(sample_name)
+            .is_none_or(|count| count == 0)
+        {
+            // Rewind the internal batch cursor. Without this, a second call on a
+            // missing sample would pass a stale `samples_loaded` offset into
+            // `deserialize_contig_names` and panic with an out-of-bounds index
+            // into `sample_desc`.
+            self.collection.reset_samples_loaded();
+            let num_batches = self.collection.get_no_contig_batches(&self.archive)?;
+            for batch_id in 0..num_batches {
+                self.collection
+                    .load_contig_names_batch(&mut self.archive, batch_id)?;
+            }
+        }
+
+        self.collection
+            .get_contig_list(sample_name)
+            .ok_or_else(|| anyhow!("Sample not found: {sample_name}"))
+    }
+
     /// Get the length of a contig without decompressing it
     ///
     /// This is O(1) once segment metadata is loaded, as it computes the length
@@ -240,12 +320,9 @@ impl Decompressor {
     /// # Returns
     /// The total length of the contig in bases
     pub fn get_contig_length(&mut self, sample_name: &str, contig_name: &str) -> Result<usize> {
-        // Load contig batches if needed
-        if self
-            .collection
-            .get_no_contigs(sample_name)
-            .is_none_or(|count| count == 0)
-        {
+        // Load contig batches if needed (full load including details)
+        if !self.collection.are_details_loaded() {
+            self.collection.reset_samples_loaded();
             let num_batches = self.collection.get_no_contig_batches(&self.archive)?;
             for batch_id in 0..num_batches {
                 self.collection
@@ -312,11 +389,8 @@ impl Decompressor {
         }
 
         // Load contig batches if needed
-        if self
-            .collection
-            .get_no_contigs(sample_name)
-            .is_none_or(|count| count == 0)
-        {
+        if !self.collection.are_details_loaded() {
+            self.collection.reset_samples_loaded();
             let num_batches = self.collection.get_no_contig_batches(&self.archive)?;
             for batch_id in 0..num_batches {
                 self.collection
@@ -476,8 +550,7 @@ impl Decompressor {
             return Ok(ref_data.clone());
         }
 
-        let archive_version = ragc_common::AGC_FILE_MAJOR * 1000 + ragc_common::AGC_FILE_MINOR;
-        let ref_stream_name = stream_ref_name(archive_version, group_id);
+        let ref_stream_name = stream_ref_name(self.archive_version, group_id);
         let stream_id = self
             .archive
             .get_stream_id(&ref_stream_name)
@@ -501,8 +574,18 @@ impl Decompressor {
         // decompress_segment_with_marker returns bytes in the stored format for references
         // Our helper already returns decompressed raw bytes for references
         let reference = decompressed;
-        self.segment_cache.insert(group_id, reference.clone());
+        self.cache_insert(group_id, reference.clone());
         Ok(reference)
+    }
+
+    /// Insert with random-victim eviction once at cap.
+    /// (Random = whichever key `HashMap::keys().next()` hands back.)
+    fn cache_insert(&mut self, group_id: u32, data: Contig) {
+        while self.segment_cache.len() >= self.cache_cap {
+            let k = *self.segment_cache.keys().next().unwrap();
+            self.segment_cache.remove(&k);
+        }
+        self.segment_cache.insert(group_id, data);
     }
 
     /// Extract all contigs from a sample
@@ -709,7 +792,7 @@ impl Decompressor {
         const PACK_CARDINALITY: usize = 50; // C++ default
         const NO_RAW_GROUPS: u32 = 16;
 
-        let archive_version = AGC_FILE_MAJOR * 1000 + AGC_FILE_MINOR;
+        let archive_version = self.archive_version;
 
         if self.config.verbosity > 1 {
             eprintln!(
@@ -792,7 +875,7 @@ impl Decompressor {
                 }
 
                 // Cache the reference
-                self.segment_cache.insert(desc.group_id, decompressed_ref);
+                self.cache_insert(desc.group_id, decompressed_ref);
             }
 
             // If this IS the reference (in_group_id == 0), return it directly
