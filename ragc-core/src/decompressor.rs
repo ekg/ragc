@@ -9,8 +9,8 @@ use crate::{
 
 use anyhow::{anyhow, Context, Result};
 use ragc_common::{
-    stream_delta_name, stream_ref_name, Archive, CollectionV3, Contig, SegmentDesc, AGC_FILE_MAJOR,
-    AGC_FILE_MINOR, CONTIG_SEPARATOR,
+    stream_delta_name, stream_ref_name, Archive, CollectionV3, Contig, SegmentDesc,
+    CONTIG_SEPARATOR,
 };
 use std::collections::HashMap;
 use std::fs::File;
@@ -80,6 +80,9 @@ pub struct Decompressor {
 
     // Archive path for cloning
     archive_path: String,
+
+    // Archive format version, major * 1000 + minor (2000 for C++ AGC 2.x, 3000 for AGC 3.x and ragc)
+    archive_version: u32,
 }
 
 impl Decompressor {
@@ -92,6 +95,15 @@ impl Decompressor {
 
         let mut collection = CollectionV3::new();
 
+        let archive_version = Self::load_archive_version(&mut archive)?;
+        if !(2000..4000).contains(&archive_version) {
+            anyhow::bail!(
+                "AGC archive format {}.{} is not supported: ragc reads formats 2 and 3",
+                archive_version / 1000,
+                archive_version % 1000
+            );
+        }
+
         // Load segment_size, kmer_length, and min_match_len from params stream
         let (segment_size, kmer_length, min_match_len) = Self::load_params(&mut archive)?;
 
@@ -103,8 +115,12 @@ impl Decompressor {
         collection.set_config(segment_size, kmer_length, None);
 
         // Load collection metadata
-        collection.prepare_for_decompression(&archive)?;
-        collection.load_batch_sample_names(&mut archive)?;
+        if archive_version < 3000 {
+            collection.load_v2(&mut archive)?;
+        } else {
+            collection.prepare_for_decompression(&archive)?;
+            collection.load_batch_sample_names(&mut archive)?;
+        }
 
         if config.verbosity > 0 {
             eprintln!(
@@ -126,7 +142,32 @@ impl Decompressor {
             kmer_length,
             min_match_len,
             archive_path: archive_path.to_string(),
+            archive_version,
         })
+    }
+
+    /// Archive format version from the `file_type_info` stream: NUL-terminated key and value
+    /// pairs, as many as the part's metadata says, with `file_version_major` and `file_version_minor`.
+    fn load_archive_version(archive: &mut Archive) -> Result<u32> {
+        let stream_id = archive
+            .get_stream_id("file_type_info")
+            .ok_or_else(|| anyhow!("file_type_info stream not found in archive"))?;
+        let (data, n_items) = archive.get_part_by_id(stream_id, 0)?;
+        let mut fields = data.split(|&b| b == 0).map(String::from_utf8_lossy);
+        let mut info = HashMap::new();
+        for _ in 0..n_items {
+            match (fields.next(), fields.next()) {
+                (Some(key), Some(value)) => info.insert(key.to_string(), value.to_string()),
+                _ => anyhow::bail!("file_type_info has fewer than its {n_items} key-value pairs"),
+            };
+        }
+        let number = |key: &str| -> Result<u32> {
+            info.get(key)
+                .ok_or_else(|| anyhow!("file_type_info has no {key}"))?
+                .parse::<u32>()
+                .with_context(|| format!("file_type_info {key} is not a number"))
+        };
+        Ok(number("file_version_major")? * 1000 + number("file_version_minor")?)
     }
 
     /// Load archive parameters from the params stream
@@ -509,8 +550,7 @@ impl Decompressor {
             return Ok(ref_data.clone());
         }
 
-        let archive_version = ragc_common::AGC_FILE_MAJOR * 1000 + ragc_common::AGC_FILE_MINOR;
-        let ref_stream_name = stream_ref_name(archive_version, group_id);
+        let ref_stream_name = stream_ref_name(self.archive_version, group_id);
         let stream_id = self
             .archive
             .get_stream_id(&ref_stream_name)
@@ -752,7 +792,7 @@ impl Decompressor {
         const PACK_CARDINALITY: usize = 50; // C++ default
         const NO_RAW_GROUPS: u32 = 16;
 
-        let archive_version = AGC_FILE_MAJOR * 1000 + AGC_FILE_MINOR;
+        let archive_version = self.archive_version;
 
         if self.config.verbosity > 1 {
             eprintln!(
