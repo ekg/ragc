@@ -1225,9 +1225,13 @@ impl CollectionV3 {
                 .get_stream_id(name)
                 .with_context(|| format!("{name} stream not found in archive of format 2"))?;
             let (data, raw_size) = archive.get_part_by_id(id, i)?;
-            let data = zstd::decode_all(&data[..]).with_context(|| format!("Failed to decompress {name} part {i}"))?;
+            let data = zstd::decode_all(&data[..])
+                .with_context(|| format!("Failed to decompress {name} part {i}"))?;
             if data.len() != raw_size as usize {
-                anyhow::bail!("{name} part {i}: decompressed {} bytes, expected {raw_size}", data.len());
+                anyhow::bail!(
+                    "{name} part {i}: decompressed {} bytes, expected {raw_size}",
+                    data.len()
+                );
             }
             Ok(data)
         };
@@ -1284,7 +1288,10 @@ impl CollectionV3 {
                 }
             }
             if !ptr.is_empty() {
-                anyhow::bail!("collection-details part {b} has {} bytes left after its samples", ptr.len());
+                anyhow::bail!(
+                    "collection-details part {b} has {} bytes left after its samples",
+                    ptr.len()
+                );
             }
         }
         self.samples_loaded = no_samples;
