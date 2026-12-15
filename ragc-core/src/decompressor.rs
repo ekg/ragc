@@ -507,6 +507,20 @@ impl Decompressor {
     /// Reconstruct a contig from its segment descriptors
     fn reconstruct_contig(&self, segments: &[SegmentDesc]) -> Result<Contig> {
         let mut contig = Contig::new();
+        let overlap = self.kmer_length as usize;
+        if let Some((first, rest)) = segments.split_first() {
+            let expected_len = rest
+                .iter()
+                .try_fold(first.raw_length as usize, |len, segment| {
+                    len.checked_add((segment.raw_length as usize).checked_sub(overlap)?)
+                });
+            if let Some(expected_len) = expected_len {
+                // Grow chromosome-sized buffers once. The descriptors are only a
+                // capacity hint, so an invalid size or failed reservation can fall back
+                // to growing the buffer from the decoded segments.
+                let _ = contig.try_reserve_exact(expected_len);
+            }
+        }
         #[cfg(feature = "verbose_debug")]
         let should_debug = crate::env_cache::debug_reconstruct() && segments.len() > 1;
         #[cfg(not(feature = "verbose_debug"))]
@@ -551,7 +565,6 @@ impl Decompressor {
             } else {
                 // Subsequent segments: skip first k bases (full k-mer overlap)
                 // Each segment includes the FULL k-mer at the start
-                let overlap = self.kmer_length as usize;
                 if segment_data.len() < overlap {
                     eprintln!(
                         "ERROR: Segment {} too short! Length={}, overlap={}",
