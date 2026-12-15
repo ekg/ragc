@@ -3,7 +3,7 @@
 
 use crate::{
     genome_io::{GenomeWriter, CNV_NUM},
-    lz_diff::LZDiff,
+    lz_diff::{LZDiff, PaddedReference},
     segment_compression::decompress_segment_with_marker,
 };
 
@@ -40,7 +40,7 @@ pub struct Decompressor {
     loaded_collection: Mutex<Option<Arc<CollectionV3>>>,
 
     // Cached segment data (group_id -> reference segment)
-    segment_cache: RwLock<HashMap<u32, Arc<Contig>>>,
+    segment_cache: RwLock<HashMap<u32, Arc<PaddedReference>>>,
 
     // Archive parameters
     _segment_size: u32,
@@ -383,10 +383,10 @@ impl Decompressor {
 
     /// Get the reference segment for a group (loads and caches it if needed)
     pub fn get_reference_segment(&mut self, group_id: u32) -> Result<Contig> {
-        Ok(self.reference_segment(group_id)?.as_ref().clone())
+        Ok(self.reference_segment(group_id)?.bases().to_vec())
     }
 
-    fn reference_segment(&self, group_id: u32) -> Result<Arc<Contig>> {
+    fn reference_segment(&self, group_id: u32) -> Result<Arc<PaddedReference>> {
         if let Some(reference) = self
             .segment_cache
             .read()
@@ -431,6 +431,7 @@ impl Decompressor {
             );
         }
 
+        let reference = PaddedReference::new(reference, self.min_match_len);
         let mut cache = self
             .segment_cache
             .write()
@@ -656,7 +657,7 @@ impl Decompressor {
 
             let reference = self.reference_segment(desc.group_id)?;
             if desc.in_group_id == 0 {
-                return Ok(reference.as_ref().clone());
+                return Ok(reference.bases().to_vec());
             }
 
             // Otherwise, load LZ-encoded segment from delta stream
@@ -714,11 +715,9 @@ impl Decompressor {
             }
 
             let decoded = if lz_encoded.is_empty() {
-                reference.as_ref().clone()
+                reference.bases().to_vec()
             } else {
-                let mut lz_diff = LZDiff::new(self.min_match_len);
-                lz_diff.prepare_decode(&reference);
-                lz_diff.decode(&lz_encoded)
+                LZDiff::decode_with_reference(&lz_encoded, &reference, self.min_match_len)
             };
 
             // Debug: check for corruption pattern (AAAA = zeros)
@@ -726,7 +725,7 @@ impl Decompressor {
                 // Critical: check if decoded length mismatches raw_length
                 if decoded.len() as u32 != desc.raw_length {
                     eprintln!("RAGC_DEBUG_DECODE_MISMATCH: group={} in_group={} raw_len={} decoded_len={} ref_len={} lz_encoded_len={}",
-                        desc.group_id, desc.in_group_id, desc.raw_length, decoded.len(), reference.len(), lz_encoded.len());
+                        desc.group_id, desc.in_group_id, desc.raw_length, decoded.len(), reference.bases().len(), lz_encoded.len());
                     eprintln!(
                         "  LZ encoded bytes (first 100): {:?}",
                         &lz_encoded[..lz_encoded.len().min(100)]
@@ -734,7 +733,7 @@ impl Decompressor {
 
                     // Show first few bytes of decoded and expected
                     let dec_start: Vec<u8> = decoded.iter().take(30).copied().collect();
-                    let ref_start: Vec<u8> = reference.iter().take(30).copied().collect();
+                    let ref_start: Vec<u8> = reference.bases().iter().take(30).copied().collect();
                     eprintln!("  Decoded[0:30]={:?}", dec_start);
                     eprintln!("  Reference[0:30]={:?}", ref_start);
                 }
