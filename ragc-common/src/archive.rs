@@ -5,9 +5,46 @@ use crate::varint::{read_varint, write_varint};
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::path::Path;
+#[cfg(not(unix))]
 use std::sync::Mutex;
+
+struct ArchiveReader {
+    #[cfg(unix)]
+    file: File,
+    #[cfg(not(unix))]
+    reader: Mutex<BufReader<File>>,
+}
+
+impl ArchiveReader {
+    fn new(reader: BufReader<File>) -> Self {
+        Self {
+            #[cfg(unix)]
+            file: reader.into_inner(),
+            #[cfg(not(unix))]
+            reader: Mutex::new(reader),
+        }
+    }
+
+    fn read_exact_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            self.file.read_exact_at(buffer, offset)
+        }
+        #[cfg(not(unix))]
+        {
+            let mut reader = self
+                .reader
+                .lock()
+                .map_err(|_| io::Error::other("Archive reader lock is poisoned"))?;
+            reader.seek(SeekFrom::Start(offset))?;
+            reader.read_exact(buffer)
+        }
+    }
+}
 
 /// A part within a stream (offset and size in file)
 #[derive(Debug, Clone)]
@@ -49,7 +86,7 @@ impl Stream {
 /// Archive for reading/writing AGC data
 pub struct Archive {
     input_mode: bool,
-    reader: Option<Mutex<BufReader<File>>>,
+    reader: Option<ArchiveReader>,
     data_end: u64,
     writer: Option<BufWriter<File>>,
     f_offset: u64,
@@ -96,7 +133,7 @@ impl Archive {
             let file = File::open(path).context("Failed to open archive for reading")?;
             let mut reader = BufReader::new(file);
             self.deserialize(&mut reader)?;
-            self.reader = Some(Mutex::new(reader));
+            self.reader = Some(ArchiveReader::new(reader));
         } else {
             let file = File::create(path).context("Failed to create archive for writing")?;
             // Use 4MB buffer to batch writes and minimize syscalls
@@ -297,29 +334,37 @@ impl Archive {
             return Ok((Vec::new(), 0));
         }
 
-        let mut reader = self
+        let reader = self
             .reader
             .as_ref()
-            .context("Archive not open for reading")?
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Archive reader lock is poisoned"))?;
+            .context("Archive not open for reading")?;
 
-        // Read the metadata and payload together under the same seek lock.
         let available = self
             .data_end
             .checked_sub(part.offset)
             .context("Part offset is past the archive data")?;
         anyhow::ensure!(part.size < available, "Part extends past the archive data");
-        reader.seek(SeekFrom::Start(part.offset))?;
-        let mut part_reader = (&mut *reader).take(available);
-        let (metadata, _) = read_varint(&mut part_reader)?;
+
+        // The metadata starts with a one-byte length. Read enough to cover any
+        // value that read_varint accepts, plus the start of the payload if it fits.
+        let mut prefix = [0u8; u8::MAX as usize + 1];
+        let prefix_len = available.min(prefix.len() as u64) as usize;
+        let prefix = &mut prefix[..prefix_len];
+        reader.read_exact_at(prefix, part.offset)?;
+        let mut payload_prefix: &[u8] = prefix;
+        let (metadata, metadata_len) = read_varint(&mut payload_prefix)?;
         anyhow::ensure!(
-            part.size <= part_reader.limit(),
+            part.size <= available - metadata_len as u64,
             "Part extends past the archive data"
         );
 
         let mut data = vec![0u8; usize::try_from(part.size).context("Part size is too large")?];
-        part_reader.read_exact(&mut data)?;
+        let copied = data.len().min(payload_prefix.len());
+        data[..copied].copy_from_slice(&payload_prefix[..copied]);
+        if copied < data.len() {
+            let offset = part.offset + (metadata_len + copied) as u64;
+            reader.read_exact_at(&mut data[copied..], offset)?;
+        }
         Ok((data, metadata))
     }
 
@@ -448,6 +493,40 @@ impl Drop for Archive {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn test_parallel_part_reads() {
+        let path = "test_parallel_archive.agc";
+        let mut writer = Archive::new_writer();
+        writer.open(path).unwrap();
+        let stream = writer.register_stream("parts");
+        let sizes = [1, 257, 10_000, 256, 255, 31];
+        let metadata = [0, u64::MAX, 7, 0x1234, 1, 0];
+        for (i, (&size, &value)) in sizes.iter().zip(&metadata).enumerate() {
+            writer
+                .add_part(stream, &vec![i as u8; size], value)
+                .unwrap();
+        }
+        writer.close().unwrap();
+
+        let mut archive = Archive::new_reader();
+        archive.open(path).unwrap();
+        std::thread::scope(|scope| {
+            for worker in 0..sizes.len() {
+                let archive = &archive;
+                scope.spawn(move || {
+                    for step in 0..(16 * sizes.len()) {
+                        let i = (worker + step) % sizes.len();
+                        let (data, value) = archive.get_part_by_id(stream, i).unwrap();
+                        assert_eq!(data, vec![i as u8; sizes[i]]);
+                        assert_eq!(value, metadata[i]);
+                    }
+                });
+            }
+        });
+        archive.close().unwrap();
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn test_rejects_truncated_footer_and_invalid_part_offset() {
