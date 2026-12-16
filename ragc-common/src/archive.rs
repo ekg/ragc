@@ -5,8 +5,46 @@ use crate::varint::{read_varint, write_varint};
 use anyhow::{Context, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::path::Path;
+#[cfg(not(unix))]
+use std::sync::Mutex;
+
+struct ArchiveReader {
+    #[cfg(unix)]
+    file: File,
+    #[cfg(not(unix))]
+    reader: Mutex<BufReader<File>>,
+}
+
+impl ArchiveReader {
+    fn new(reader: BufReader<File>) -> Self {
+        Self {
+            #[cfg(unix)]
+            file: reader.into_inner(),
+            #[cfg(not(unix))]
+            reader: Mutex::new(reader),
+        }
+    }
+
+    fn read_exact_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            self.file.read_exact_at(buffer, offset)
+        }
+        #[cfg(not(unix))]
+        {
+            let mut reader = self
+                .reader
+                .lock()
+                .map_err(|_| io::Error::other("Archive reader lock is poisoned"))?;
+            reader.seek(SeekFrom::Start(offset))?;
+            reader.read_exact(buffer)
+        }
+    }
+}
 
 /// A part within a stream (offset and size in file)
 #[derive(Debug, Clone)]
@@ -48,8 +86,8 @@ impl Stream {
 /// Archive for reading/writing AGC data
 pub struct Archive {
     input_mode: bool,
-    file: Option<File>,
-    reader: Option<BufReader<File>>,
+    reader: Option<ArchiveReader>,
+    data_end: u64,
     writer: Option<BufWriter<File>>,
     f_offset: u64,
     streams: Vec<Stream>,
@@ -65,8 +103,8 @@ impl Archive {
     pub fn new_reader() -> Self {
         Archive {
             input_mode: true,
-            file: None,
             reader: None,
+            data_end: 0,
             writer: None,
             f_offset: 0,
             streams: Vec::new(),
@@ -79,8 +117,8 @@ impl Archive {
     pub fn new_writer() -> Self {
         Archive {
             input_mode: false,
-            file: None,
             reader: None,
+            data_end: 0,
             writer: None,
             f_offset: 0,
             streams: Vec::new(),
@@ -93,15 +131,14 @@ impl Archive {
     pub fn open<P: AsRef<Path>>(&mut self, path: P) -> Result<()> {
         if self.input_mode {
             let file = File::open(path).context("Failed to open archive for reading")?;
-            self.reader = Some(BufReader::new(file.try_clone()?));
-            self.file = Some(file);
-            self.deserialize()?;
+            let mut reader = BufReader::new(file);
+            self.deserialize(&mut reader)?;
+            self.reader = Some(ArchiveReader::new(reader));
         } else {
             let file = File::create(path).context("Failed to create archive for writing")?;
             // Use 4MB buffer to batch writes and minimize syscalls
             // Default 8KB buffer causes ~200 syscalls for typical archives
-            self.writer = Some(BufWriter::with_capacity(4 * 1024 * 1024, file.try_clone()?));
-            self.file = Some(file);
+            self.writer = Some(BufWriter::with_capacity(4 * 1024 * 1024, file));
         }
         self.f_offset = 0;
         Ok(())
@@ -118,7 +155,6 @@ impl Archive {
 
         self.reader = None;
         self.writer = None;
-        self.file = None;
         Ok(())
     }
 
@@ -277,47 +313,59 @@ impl Archive {
         let part = stream.parts[stream.cur_id].clone();
         stream.cur_id += 1;
 
-        self.read_part_data(&part)
+        self.read_part_data(&part).map(Some)
     }
 
     /// Get a specific part by ID from a stream (random access)
-    pub fn get_part_by_id(&mut self, stream_id: usize, part_id: usize) -> Result<(Vec<u8>, u64)> {
-        if stream_id >= self.streams.len() {
-            anyhow::bail!("Invalid stream ID: {stream_id}");
-        }
-
-        let stream = &self.streams[stream_id];
-        if part_id >= stream.parts.len() {
-            anyhow::bail!("Invalid part ID: {part_id}");
-        }
-
-        let part = stream.parts[part_id].clone();
-        self.read_part_data(&part)
-            .map(|opt| opt.expect("Part should exist"))
+    pub fn get_part_by_id(&self, stream_id: usize, part_id: usize) -> Result<(Vec<u8>, u64)> {
+        let stream = self
+            .streams
+            .get(stream_id)
+            .with_context(|| format!("Invalid stream ID: {stream_id}"))?;
+        let part = stream
+            .parts
+            .get(part_id)
+            .with_context(|| format!("Invalid part ID: {part_id}"))?;
+        self.read_part_data(part)
     }
 
-    /// Read part data from file
-    fn read_part_data(&mut self, part: &Part) -> Result<Option<(Vec<u8>, u64)>> {
+    fn read_part_data(&self, part: &Part) -> Result<(Vec<u8>, u64)> {
         if part.size == 0 {
-            return Ok(Some((Vec::new(), 0)));
+            return Ok((Vec::new(), 0));
         }
 
         let reader = self
             .reader
-            .as_mut()
+            .as_ref()
             .context("Archive not open for reading")?;
 
-        // Seek to part offset
-        reader.seek(SeekFrom::Start(part.offset))?;
+        let available = self
+            .data_end
+            .checked_sub(part.offset)
+            .context("Part offset is past the archive data")?;
+        anyhow::ensure!(part.size < available, "Part extends past the archive data");
 
-        // Read metadata
-        let (metadata, _) = read_varint(reader)?;
+        // The metadata starts with a one-byte length. Read enough to cover any
+        // value that read_varint accepts, plus the start of the payload if it fits.
+        let mut prefix = [0u8; u8::MAX as usize + 1];
+        let prefix_len = available.min(prefix.len() as u64) as usize;
+        let prefix = &mut prefix[..prefix_len];
+        reader.read_exact_at(prefix, part.offset)?;
+        let mut payload_prefix: &[u8] = prefix;
+        let (metadata, metadata_len) = read_varint(&mut payload_prefix)?;
+        anyhow::ensure!(
+            part.size <= available - metadata_len as u64,
+            "Part extends past the archive data"
+        );
 
-        // Read data (part.size is the data size, not including metadata)
-        let mut data = vec![0u8; part.size as usize];
-        reader.read_exact(&mut data)?;
-
-        Ok(Some((data, metadata)))
+        let mut data = vec![0u8; usize::try_from(part.size).context("Part size is too large")?];
+        let copied = data.len().min(payload_prefix.len());
+        data[..copied].copy_from_slice(&payload_prefix[..copied]);
+        if copied < data.len() {
+            let offset = part.offset + (metadata_len + copied) as u64;
+            reader.read_exact_at(&mut data[copied..], offset)?;
+        }
+        Ok((data, metadata))
     }
 
     /// Serialize footer to file (write mode)
@@ -366,24 +414,22 @@ impl Archive {
     }
 
     /// Deserialize footer from file (read mode)
-    fn deserialize(&mut self) -> Result<()> {
-        let file = self.file.as_mut().context("Archive not open")?;
-
-        // Get file size
-        let file_size = file.metadata()?.len();
-
-        // Read footer size (last 8 bytes)
-        file.seek(SeekFrom::End(-8))?;
+    fn deserialize(&mut self, reader: &mut BufReader<File>) -> Result<()> {
+        let file_size = reader.get_ref().metadata()?.len();
+        let size_offset = file_size
+            .checked_sub(8)
+            .context("Archive is missing its footer size")?;
+        reader.seek(SeekFrom::Start(size_offset))?;
         let mut footer_size_bytes = [0u8; 8];
-        file.read_exact(&mut footer_size_bytes)?;
+        reader.read_exact(&mut footer_size_bytes)?;
         let footer_size = u64::from_le_bytes(footer_size_bytes);
-
-        // Seek to start of footer
-        file.seek(SeekFrom::Start(file_size - 8 - footer_size))?;
-
-        // Read footer into buffer
-        let mut footer = vec![0u8; footer_size as usize];
-        file.read_exact(&mut footer)?;
+        let footer_offset = size_offset
+            .checked_sub(footer_size)
+            .context("Archive footer extends past the start of the file")?;
+        reader.seek(SeekFrom::Start(footer_offset))?;
+        let mut footer =
+            vec![0u8; usize::try_from(footer_size).context("Archive footer is too large")?];
+        reader.read_exact(&mut footer)?;
 
         // Parse footer
         let mut cursor = std::io::Cursor::new(&footer);
@@ -391,8 +437,8 @@ impl Archive {
         // Read number of streams
         let (num_streams, _) = read_varint(&mut cursor)?;
 
-        self.streams.clear();
-        self.stream_map.clear();
+        let mut streams = Vec::new();
+        let mut stream_map = HashMap::new();
 
         for i in 0..num_streams {
             // Read stream name (null-terminated)
@@ -426,16 +472,13 @@ impl Archive {
             // Reset cur_id for reading
             stream.cur_id = 0;
 
-            self.streams.push(stream);
-            self.stream_map.insert(stream_name, i as usize);
+            streams.push(stream);
+            stream_map.insert(stream_name, i as usize);
         }
 
-        // Seek back to beginning for reading parts
-        file.seek(SeekFrom::Start(0))?;
-        if let Some(ref mut reader) = self.reader {
-            reader.seek(SeekFrom::Start(0))?;
-        }
-
+        self.streams = streams;
+        self.stream_map = stream_map;
+        self.data_end = footer_offset;
         Ok(())
     }
 }
@@ -450,6 +493,63 @@ impl Drop for Archive {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn test_parallel_part_reads() {
+        let path = "test_parallel_archive.agc";
+        let mut writer = Archive::new_writer();
+        writer.open(path).unwrap();
+        let stream = writer.register_stream("parts");
+        let sizes = [1, 257, 10_000, 256, 255, 31];
+        let metadata = [0, u64::MAX, 7, 0x1234, 1, 0];
+        for (i, (&size, &value)) in sizes.iter().zip(&metadata).enumerate() {
+            writer
+                .add_part(stream, &vec![i as u8; size], value)
+                .unwrap();
+        }
+        writer.close().unwrap();
+
+        let mut archive = Archive::new_reader();
+        archive.open(path).unwrap();
+        std::thread::scope(|scope| {
+            for worker in 0..sizes.len() {
+                let archive = &archive;
+                scope.spawn(move || {
+                    for step in 0..(16 * sizes.len()) {
+                        let i = (worker + step) % sizes.len();
+                        let (data, value) = archive.get_part_by_id(stream, i).unwrap();
+                        assert_eq!(data, vec![i as u8; sizes[i]]);
+                        assert_eq!(value, metadata[i]);
+                    }
+                });
+            }
+        });
+        archive.close().unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn test_rejects_truncated_footer_and_invalid_part_offset() {
+        let path = "test_invalid_archive.agc";
+        let mut archive = Archive::new_reader();
+        fs::write(path, []).unwrap();
+        assert!(archive.open(path).is_err());
+        fs::write(path, 1u64.to_le_bytes()).unwrap();
+        assert!(archive.open(path).is_err());
+
+        let mut footer = Vec::new();
+        write_varint(&mut footer, 1).unwrap(); // One stream
+        footer.extend_from_slice(b"stream\0");
+        for value in [1, 1, 1024, 1] {
+            write_varint(&mut footer, value).unwrap(); // Part count, raw size, offset, part size
+        }
+        footer.extend_from_slice(&(footer.len() as u64).to_le_bytes());
+        fs::write(path, footer).unwrap();
+        archive.open(path).unwrap();
+        assert!(archive.get_part_by_id(0, 0).is_err());
+        archive.close().unwrap();
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn test_archive_write_read() {

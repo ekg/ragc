@@ -3,7 +3,7 @@
 
 use crate::{
     genome_io::{GenomeWriter, CNV_NUM},
-    lz_diff::LZDiff,
+    lz_diff::{LZDiff, PaddedReference},
     segment_compression::decompress_segment_with_marker,
 };
 
@@ -15,6 +15,7 @@ use ragc_common::{
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Configuration for the decompressor
 #[derive(Debug, Clone)]
@@ -30,37 +31,16 @@ impl Default for DecompressorConfig {
 
 /// AGC Decompressor
 ///
-/// Provides thread-safe read access to AGC archives.
-/// For concurrent access, use `clone_for_thread()` to create independent readers.
-///
-/// # Thread Safety
-/// - `Decompressor` is NOT `Sync` - cannot be shared between threads
-/// - Use `clone_for_thread()` to create independent readers (cheap - shares archive data)
-/// - Each clone can be used from a separate thread independently
-///
-/// # Example
-/// ```no_run
-/// use ragc_core::{Decompressor, DecompressorConfig};
-/// use std::thread;
-///
-/// let dec = Decompressor::open("data.agc", DecompressorConfig::default())?;
-/// let samples = dec.list_samples();
-///
-/// let handles: Vec<_> = samples.into_iter().map(|sample_name| {
-///     let mut thread_dec = dec.clone_for_thread().unwrap();
-///     thread::spawn(move || {
-///         thread_dec.get_sample(&sample_name)
-///     })
-/// }).collect();
-/// # Ok::<(), anyhow::Error>(())
-/// ```
+/// Share a decompressor between threads to extract samples or contigs concurrently.
+/// Contig metadata and cached references are shared across those calls.
 pub struct Decompressor {
     config: DecompressorConfig,
     archive: Archive,
     collection: CollectionV3,
+    loaded_collection: Mutex<Option<Arc<CollectionV3>>>,
 
     // Cached segment data (group_id -> reference segment)
-    segment_cache: HashMap<u32, Contig>,
+    segment_cache: RwLock<HashMap<u32, Arc<PaddedReference>>>,
 
     // Archive parameters
     _segment_size: u32,
@@ -82,7 +62,7 @@ impl Decompressor {
         let mut collection = CollectionV3::new();
 
         // Load segment_size, kmer_length, and min_match_len from params stream
-        let (segment_size, kmer_length, min_match_len) = Self::load_params(&mut archive)?;
+        let (segment_size, kmer_length, min_match_len) = Self::load_params(&archive)?;
 
         if config.verbosity > 1 {
             eprintln!("Loaded params: segment_size={segment_size}, kmer_length={kmer_length}");
@@ -108,7 +88,8 @@ impl Decompressor {
             config,
             archive,
             collection,
-            segment_cache: HashMap::new(),
+            loaded_collection: Mutex::new(None),
+            segment_cache: RwLock::new(HashMap::new()),
             _segment_size: segment_size,
             kmer_length,
             min_match_len,
@@ -122,7 +103,7 @@ impl Decompressor {
     /// - 12 bytes: kmer_length, min_match_len, pack_cardinality (older C++ AGC)
     /// - 16 bytes: kmer_length, min_match_len, pack_cardinality, segment_size (newer C++ AGC)
     /// - 20 bytes: kmer_length, min_match_len, pack_cardinality, segment_size, no_raw_groups (ragc)
-    fn load_params(archive: &mut Archive) -> Result<(u32, u32, u32)> {
+    fn load_params(archive: &Archive) -> Result<(u32, u32, u32)> {
         // Get params stream
         let stream_id = archive
             .get_stream_id("params")
@@ -182,50 +163,31 @@ impl Decompressor {
         stats
     }
 
+    fn collection_with_contigs(&self) -> Result<Arc<CollectionV3>> {
+        let mut loaded = self
+            .loaded_collection
+            .lock()
+            .map_err(|_| anyhow!("Contig metadata lock is poisoned"))?;
+        if let Some(collection) = loaded.as_ref() {
+            return Ok(Arc::clone(collection));
+        }
+
+        // The batches use cumulative sample offsets and must be loaded in order.
+        // Publish the collection only after all batches have loaded successfully.
+        let mut collection = self.collection.clone();
+        for batch_id in 0..collection.get_no_contig_batches(&self.archive)? {
+            collection.load_contig_batch(&self.archive, batch_id)?;
+        }
+        let collection = Arc::new(collection);
+        *loaded = Some(Arc::clone(&collection));
+        Ok(collection)
+    }
+
     /// Get list of contigs for a specific sample
     pub fn list_contigs(&mut self, sample_name: &str) -> Result<Vec<String>> {
-        if self.config.verbosity > 1 {
-            eprintln!("list_contigs called for: {sample_name}");
-            eprintln!(
-                "get_no_contigs before load: {:?}",
-                self.collection.get_no_contigs(sample_name)
-            );
-        }
-
-        // Load ALL contig batches if sample not found (samples may be in any batch)
-        if self
-            .collection
-            .get_no_contigs(sample_name)
-            .is_none_or(|count| count == 0)
-        {
-            if self.config.verbosity > 1 {
-                eprintln!("Loading all contig batches for sample: {sample_name}");
-            }
-            let num_batches = self.collection.get_no_contig_batches(&self.archive)?;
-            for batch_id in 0..num_batches {
-                self.collection
-                    .load_contig_batch(&mut self.archive, batch_id)?;
-            }
-
-            if self.config.verbosity > 1 {
-                eprintln!(
-                    "After load: get_no_contigs = {:?}",
-                    self.collection.get_no_contigs(sample_name)
-                );
-            }
-        } else if self.config.verbosity > 1 {
-            eprintln!(
-                "Contig batch already loaded, get_no_contigs = {:?}",
-                self.collection.get_no_contigs(sample_name)
-            );
-        }
-
-        let result = self.collection.get_contig_list(sample_name);
-        if self.config.verbosity > 1 {
-            eprintln!("get_contig_list result: {result:?}");
-        }
-
-        result.ok_or_else(|| anyhow!("Sample not found: {sample_name}"))
+        self.collection_with_contigs()?
+            .get_contig_list(sample_name)
+            .ok_or_else(|| anyhow!("Sample not found: {sample_name}"))
     }
 
     /// Get the length of a contig without decompressing it
@@ -240,22 +202,9 @@ impl Decompressor {
     /// # Returns
     /// The total length of the contig in bases
     pub fn get_contig_length(&mut self, sample_name: &str, contig_name: &str) -> Result<usize> {
-        // Load contig batches if needed
-        if self
-            .collection
-            .get_no_contigs(sample_name)
-            .is_none_or(|count| count == 0)
-        {
-            let num_batches = self.collection.get_no_contig_batches(&self.archive)?;
-            for batch_id in 0..num_batches {
-                self.collection
-                    .load_contig_batch(&mut self.archive, batch_id)?;
-            }
-        }
-
         // Get segment descriptors
         let segments = self
-            .collection
+            .collection_with_contigs()?
             .get_contig_desc(sample_name, contig_name)
             .ok_or_else(|| anyhow!("Contig not found: {sample_name}/{contig_name}"))?;
 
@@ -311,22 +260,9 @@ impl Decompressor {
             return Ok(Vec::new());
         }
 
-        // Load contig batches if needed
-        if self
-            .collection
-            .get_no_contigs(sample_name)
-            .is_none_or(|count| count == 0)
-        {
-            let num_batches = self.collection.get_no_contig_batches(&self.archive)?;
-            for batch_id in 0..num_batches {
-                self.collection
-                    .load_contig_batch(&mut self.archive, batch_id)?;
-            }
-        }
-
         // Get segment descriptors
         let segments = self
-            .collection
+            .collection_with_contigs()?
             .get_contig_desc(sample_name, contig_name)
             .ok_or_else(|| anyhow!("Contig not found: {sample_name}/{contig_name}"))?;
 
@@ -403,23 +339,10 @@ impl Decompressor {
     }
 
     /// Extract a specific contig from a sample
-    pub fn get_contig(&mut self, sample_name: &str, contig_name: &str) -> Result<Contig> {
-        // Load ALL contig batches if sample not found (samples may be in any batch)
-        if self
-            .collection
-            .get_no_contigs(sample_name)
-            .is_none_or(|count| count == 0)
-        {
-            let num_batches = self.collection.get_no_contig_batches(&self.archive)?;
-            for batch_id in 0..num_batches {
-                self.collection
-                    .load_contig_batch(&mut self.archive, batch_id)?;
-            }
-        }
-
+    pub fn get_contig(&self, sample_name: &str, contig_name: &str) -> Result<Contig> {
         // Get contig segment descriptors
         let segments = self
-            .collection
+            .collection_with_contigs()?
             .get_contig_desc(sample_name, contig_name)
             .ok_or_else(|| anyhow!("Contig not found: {sample_name}/{contig_name}"))?;
 
@@ -448,19 +371,7 @@ impl Decompressor {
         sample_name: &str,
         contig_name: &str,
     ) -> Result<Vec<ragc_common::SegmentDesc>> {
-        // Ensure batches loaded
-        if self
-            .collection
-            .get_no_contigs(sample_name)
-            .is_none_or(|count| count == 0)
-        {
-            let num_batches = self.collection.get_no_contig_batches(&self.archive)?;
-            for batch_id in 0..num_batches {
-                self.collection
-                    .load_contig_batch(&mut self.archive, batch_id)?;
-            }
-        }
-        self.collection
+        self.collection_with_contigs()?
             .get_contig_desc(sample_name, contig_name)
             .ok_or_else(|| anyhow!("Contig not found: {}/{}", sample_name, contig_name))
     }
@@ -470,61 +381,70 @@ impl Decompressor {
         self.get_segment(desc)
     }
 
-    /// Public: get the reference segment for a group (loads and caches if needed)
+    /// Get the reference segment for a group (loads and caches it if needed)
     pub fn get_reference_segment(&mut self, group_id: u32) -> Result<Contig> {
-        if let Some(ref_data) = self.segment_cache.get(&group_id) {
-            return Ok(ref_data.clone());
+        Ok(self.reference_segment(group_id)?.bases().to_vec())
+    }
+
+    fn reference_segment(&self, group_id: u32) -> Result<Arc<PaddedReference>> {
+        if let Some(reference) = self
+            .segment_cache
+            .read()
+            .map_err(|_| anyhow!("Reference cache lock is poisoned"))?
+            .get(&group_id)
+        {
+            return Ok(Arc::clone(reference));
         }
 
-        let archive_version = ragc_common::AGC_FILE_MAJOR * 1000 + ragc_common::AGC_FILE_MINOR;
-        let ref_stream_name = stream_ref_name(archive_version, group_id);
+        let archive_version = AGC_FILE_MAJOR * 1000 + AGC_FILE_MINOR;
+        let stream_name = stream_ref_name(archive_version, group_id);
         let stream_id = self
             .archive
-            .get_stream_id(&ref_stream_name)
-            .ok_or_else(|| anyhow!("Reference stream not found: {}", ref_stream_name))?;
-
+            .get_stream_id(&stream_name)
+            .ok_or_else(|| anyhow!("Reference stream not found: {stream_name}"))?;
         let (mut data, metadata) = self.archive.get_part_by_id(stream_id, 0)?;
-        // Decompress if needed; metadata holds original length for packed format
-        let decompressed = if data.is_empty() {
-            Vec::new()
-        } else if data.last() == Some(&0) {
-            // Plain ZSTD stream with marker 0
-            data.pop();
-            decompress_segment_with_marker(&data, 0)?
+        let mut reference = if metadata == 0 {
+            data
         } else {
-            // Tuple-packed with marker 1
-            let marker = data.pop().unwrap();
+            let marker = data
+                .pop()
+                .ok_or_else(|| anyhow!("Empty compressed reference data"))?;
             decompress_segment_with_marker(&data, marker)?
         };
 
-        // Unpack 2-bit encoded reference to 1-byte bases if needed
-        // decompress_segment_with_marker returns bytes in the stored format for references
-        // Our helper already returns decompressed raw bytes for references
-        let reference = decompressed;
-        self.segment_cache.insert(group_id, reference.clone());
-        Ok(reference)
+        // Use the original length of the reference from the archive, since the
+        // segment being decoded can have a different length.
+        let expected_len = if metadata == 0 {
+            reference.len()
+        } else {
+            metadata as usize
+        };
+        let is_packed =
+            reference.len() * 4 >= expected_len && reference.len() * 4 < expected_len + 8;
+        if is_packed {
+            reference = Self::unpack_2bit(&reference, expected_len);
+        }
+        if self.config.verbosity > 1 {
+            eprintln!(
+                "Loaded reference for group {group_id}: length={}, packed={is_packed}",
+                reference.len()
+            );
+        }
+
+        let reference = PaddedReference::new(reference, self.min_match_len);
+        let mut cache = self
+            .segment_cache
+            .write()
+            .map_err(|_| anyhow!("Reference cache lock is poisoned"))?;
+        Ok(Arc::clone(
+            cache.entry(group_id).or_insert_with(|| Arc::new(reference)),
+        ))
     }
 
     /// Extract all contigs from a sample
-    pub fn get_sample(&mut self, sample_name: &str) -> Result<Vec<(String, Contig)>> {
-        // Load ALL contig batches if needed (FIX: was only loading batch 0)
-        if self
-            .collection
-            .get_no_contigs(sample_name)
-            .is_none_or(|count| count == 0)
-        {
-            // Get number of contig batches from the archive
-            let num_batches = self.collection.get_no_contig_batches(&self.archive)?;
-
-            // Load ALL contig batches, not just batch 0
-            for batch_id in 0..num_batches {
-                self.collection
-                    .load_contig_batch(&mut self.archive, batch_id)?;
-            }
-        }
-
+    pub fn get_sample(&self, sample_name: &str) -> Result<Vec<(String, Contig)>> {
         let sample_desc = self
-            .collection
+            .collection_with_contigs()?
             .get_sample_desc(sample_name)
             .ok_or_else(|| anyhow!("Sample not found: {sample_name}"))?;
 
@@ -586,8 +506,22 @@ impl Decompressor {
     }
 
     /// Reconstruct a contig from its segment descriptors
-    fn reconstruct_contig(&mut self, segments: &[SegmentDesc]) -> Result<Contig> {
+    fn reconstruct_contig(&self, segments: &[SegmentDesc]) -> Result<Contig> {
         let mut contig = Contig::new();
+        let overlap = self.kmer_length as usize;
+        if let Some((first, rest)) = segments.split_first() {
+            let expected_len = rest
+                .iter()
+                .try_fold(first.raw_length as usize, |len, segment| {
+                    len.checked_add((segment.raw_length as usize).checked_sub(overlap)?)
+                });
+            if let Some(expected_len) = expected_len {
+                // Grow chromosome-sized buffers once. The descriptors are only a
+                // capacity hint, so an invalid size or failed reservation can fall back
+                // to growing the buffer from the decoded segments.
+                let _ = contig.try_reserve_exact(expected_len);
+            }
+        }
         #[cfg(feature = "verbose_debug")]
         let should_debug = crate::env_cache::debug_reconstruct() && segments.len() > 1;
         #[cfg(not(feature = "verbose_debug"))]
@@ -632,7 +566,6 @@ impl Decompressor {
             } else {
                 // Subsequent segments: skip first k bases (full k-mer overlap)
                 // Each segment includes the FULL k-mer at the start
-                let overlap = self.kmer_length as usize;
                 if segment_data.len() < overlap {
                     eprintln!(
                         "ERROR: Segment {} too short! Length={}, overlap={}",
@@ -705,7 +638,7 @@ impl Decompressor {
     /// Two-stream architecture:
     /// - Raw groups (0-15): All segments in delta stream
     /// - LZ groups (16+): Reference in ref stream (part 0), LZ-encoded segments in delta stream
-    fn get_segment(&mut self, desc: &SegmentDesc) -> Result<Contig> {
+    fn get_segment(&self, desc: &SegmentDesc) -> Result<Contig> {
         const PACK_CARDINALITY: usize = 50; // C++ default
         const NO_RAW_GROUPS: u32 = 16;
 
@@ -722,82 +655,9 @@ impl Decompressor {
         if desc.group_id >= NO_RAW_GROUPS {
             // LZ group: two-stream architecture
 
-            // First, ensure we have the reference loaded
-            if !self.segment_cache.contains_key(&desc.group_id) {
-                // Load reference from ref stream (part 0)
-                let ref_stream_name = stream_ref_name(archive_version, desc.group_id);
-                let ref_stream_id = self
-                    .archive
-                    .get_stream_id(&ref_stream_name)
-                    .ok_or_else(|| anyhow!("Reference stream not found: {ref_stream_name}"))?;
-
-                let (mut ref_data, ref_metadata) = self.archive.get_part_by_id(ref_stream_id, 0)?;
-
-                // Decompress if needed
-                let mut decompressed_ref = if ref_metadata == 0 {
-                    ref_data
-                } else {
-                    if ref_data.is_empty() {
-                        anyhow::bail!("Empty compressed reference data");
-                    }
-                    let marker = ref_data.pop().unwrap();
-                    decompress_segment_with_marker(&ref_data, marker)?
-                };
-
-                // Check if data is in 2-bit packed format (C++ AGC compatibility)
-                // If decompressed length is ~1/4 of raw_length, it's packed
-                // Allow small tolerance for rounding (last byte can encode 1-4 bases)
-                //
-                // CRITICAL: Use ref_metadata (original reference size) NOT desc.raw_length (requested segment size)
-                // When ref_metadata != 0, it contains the original uncompressed size of the REFERENCE.
-                // desc.raw_length is the size of the segment being requested, which may differ from the reference.
-                let expected_ref_len = if ref_metadata != 0 {
-                    ref_metadata as usize
-                } else {
-                    // If ref_metadata == 0, the reference was stored uncompressed, so use actual size
-                    decompressed_ref.len()
-                };
-
-                let is_packed = decompressed_ref.len() * 4 >= expected_ref_len
-                    && decompressed_ref.len() * 4 < expected_ref_len + 8;
-
-                if self.config.verbosity > 2 {
-                    eprintln!(
-                        "  DEBUG: decompressed_len={}, expected_ref_len={}, decompressed*4={}, is_packed={}",
-                        decompressed_ref.len(),
-                        expected_ref_len,
-                        decompressed_ref.len() * 4,
-                        is_packed
-                    );
-                }
-
-                if is_packed {
-                    // Unpack from 2-bit format to 1-byte-per-base format
-                    decompressed_ref = Self::unpack_2bit(&decompressed_ref, expected_ref_len);
-
-                    if self.config.verbosity > 1 {
-                        eprintln!(
-                            "Loaded & unpacked reference for group {}: length={} (was {} bytes packed)",
-                            desc.group_id,
-                            decompressed_ref.len(),
-                            decompressed_ref.len() / 4
-                        );
-                    }
-                } else if self.config.verbosity > 1 {
-                    eprintln!(
-                        "Loaded reference for group {}: length={} (already unpacked)",
-                        desc.group_id,
-                        decompressed_ref.len()
-                    );
-                }
-
-                // Cache the reference
-                self.segment_cache.insert(desc.group_id, decompressed_ref);
-            }
-
-            // If this IS the reference (in_group_id == 0), return it directly
+            let reference = self.reference_segment(desc.group_id)?;
             if desc.in_group_id == 0 {
-                return Ok(self.segment_cache.get(&desc.group_id).unwrap().clone());
+                return Ok(reference.bases().to_vec());
             }
 
             // Otherwise, load LZ-encoded segment from delta stream
@@ -854,20 +714,10 @@ impl Decompressor {
                 eprintln!("Unpacked LZ-encoded segment: length={}", lz_encoded.len());
             }
 
-            // Decode using reference
-            let reference = self
-                .segment_cache
-                .get(&desc.group_id)
-                .ok_or_else(|| anyhow!("Reference not loaded for group {}", desc.group_id))?;
-
-            let mut lz_diff = LZDiff::new(self.min_match_len);
-            lz_diff.prepare(reference);
-
-            // Handle empty encoding (segment equals reference)
             let decoded = if lz_encoded.is_empty() {
-                reference.clone()
+                reference.bases().to_vec()
             } else {
-                lz_diff.decode(&lz_encoded)
+                LZDiff::decode_with_reference(&lz_encoded, &reference, self.min_match_len)
             };
 
             // Debug: check for corruption pattern (AAAA = zeros)
@@ -875,7 +725,7 @@ impl Decompressor {
                 // Critical: check if decoded length mismatches raw_length
                 if decoded.len() as u32 != desc.raw_length {
                     eprintln!("RAGC_DEBUG_DECODE_MISMATCH: group={} in_group={} raw_len={} decoded_len={} ref_len={} lz_encoded_len={}",
-                        desc.group_id, desc.in_group_id, desc.raw_length, decoded.len(), reference.len(), lz_encoded.len());
+                        desc.group_id, desc.in_group_id, desc.raw_length, decoded.len(), reference.bases().len(), lz_encoded.len());
                     eprintln!(
                         "  LZ encoded bytes (first 100): {:?}",
                         &lz_encoded[..lz_encoded.len().min(100)]
@@ -883,7 +733,7 @@ impl Decompressor {
 
                     // Show first few bytes of decoded and expected
                     let dec_start: Vec<u8> = decoded.iter().take(30).copied().collect();
-                    let ref_start: Vec<u8> = reference.iter().take(30).copied().collect();
+                    let ref_start: Vec<u8> = reference.bases().iter().take(30).copied().collect();
                     eprintln!("  Decoded[0:30]={:?}", dec_start);
                     eprintln!("  Reference[0:30]={:?}", ref_start);
                 }
@@ -1006,7 +856,7 @@ impl Decompressor {
     /// Clone this decompressor for use in another thread
     ///
     /// This creates an independent reader that can be used from a different thread.
-    /// The clone is lightweight as it shares the archive data structure.
+    /// The clone reopens the archive and loads its own metadata and references.
     ///
     /// # Thread Safety
     /// Each clone is fully independent and can be used from a separate thread.
@@ -1022,7 +872,7 @@ impl Decompressor {
     ///
     /// // Spawn threads to extract samples in parallel
     /// let handles: Vec<_> = samples.into_iter().map(|sample_name| {
-    ///     let mut thread_dec = dec.clone_for_thread().unwrap();
+    ///     let thread_dec = dec.clone_for_thread().unwrap();
     ///     thread::spawn(move || {
     ///         thread_dec.get_sample(&sample_name)
     ///     })
@@ -1036,8 +886,6 @@ impl Decompressor {
     /// # Ok::<(), anyhow::Error>(())
     /// ```
     pub fn clone_for_thread(&self) -> Result<Self> {
-        // Re-open the archive (cheap - just re-reads metadata)
-        // Archive data is memory-mapped or cached by the OS
         Self::open(&self.archive_path, self.config.clone())
     }
 
@@ -1072,28 +920,19 @@ impl Decompressor {
     /// Get archive inspection data for debugging/comparison
     /// Returns: (group_id, num_segments, num_reference_segments, num_delta_segments)
     pub fn get_group_statistics(&mut self) -> Result<Vec<(u32, usize, usize, usize)>> {
-        use std::collections::HashMap;
-
-        // Load ALL contig batches to get complete segment information
-        let num_batches = self.collection.get_no_contig_batches(&self.archive)?;
-        for batch_id in 0..num_batches {
-            self.collection
-                .load_contig_batch(&mut self.archive, batch_id)?;
-        }
-
+        let collection = self.collection_with_contigs()?;
         let sample_names = self.list_samples();
 
         // Now collect statistics about groups
         let mut group_stats: HashMap<u32, (usize, usize, usize)> = HashMap::new();
 
         for sample_name in &sample_names {
-            let contig_list = self
-                .collection
+            let contig_list = collection
                 .get_contig_list(sample_name)
                 .ok_or_else(|| anyhow!("Failed to get contig list for {}", sample_name))?;
 
             for contig_name in &contig_list {
-                if let Some(segments) = self.collection.get_contig_desc(sample_name, contig_name) {
+                if let Some(segments) = collection.get_contig_desc(sample_name, contig_name) {
                     for seg in segments {
                         let entry = group_stats.entry(seg.group_id).or_insert((0, 0, 0));
                         entry.0 += 1; // total segments
@@ -1121,24 +960,17 @@ impl Decompressor {
     /// Get detailed segment information for all contigs
     /// Returns: Vec<(sample_name, contig_name, Vec<SegmentDesc>)>
     pub fn get_all_segments(&mut self) -> Result<Vec<(String, String, Vec<SegmentDesc>)>> {
-        // Load ALL contig batches
-        let num_batches = self.collection.get_no_contig_batches(&self.archive)?;
-        for batch_id in 0..num_batches {
-            self.collection
-                .load_contig_batch(&mut self.archive, batch_id)?;
-        }
-
+        let collection = self.collection_with_contigs()?;
         let sample_names = self.list_samples();
         let mut all_segments = Vec::new();
 
         for sample_name in &sample_names {
-            let contig_list = self
-                .collection
+            let contig_list = collection
                 .get_contig_list(sample_name)
                 .ok_or_else(|| anyhow!("Failed to get contig list for {}", sample_name))?;
 
             for contig_name in &contig_list {
-                if let Some(segments) = self.collection.get_contig_desc(sample_name, contig_name) {
+                if let Some(segments) = collection.get_contig_desc(sample_name, contig_name) {
                     all_segments.push((
                         sample_name.clone(),
                         contig_name.clone(),

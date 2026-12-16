@@ -30,6 +30,32 @@ fn create_test_archive(path: &str, contigs: Vec<(&str, &str, Vec<u8>)>) {
 }
 
 #[test]
+fn test_extract_from_shared_decompressor() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive_path = dir.path().join("shared.agc");
+    let archive_path = archive_path.to_str().unwrap();
+    let first = vec![0; 5000];
+    let second = vec![1; 5000];
+    create_test_archive(
+        archive_path,
+        vec![
+            ("first", "chr1", first.clone()),
+            ("second", "chr2", second.clone()),
+        ],
+    );
+
+    let dec = Decompressor::open(archive_path, DecompressorConfig::default()).unwrap();
+    std::thread::scope(|scope| {
+        let sample = scope.spawn(|| dec.get_sample("second").unwrap());
+        let contig = scope.spawn(|| dec.get_contig("first", "chr1").unwrap());
+        assert_eq!(sample.join().unwrap(), vec![("chr2".to_string(), second)]);
+        assert_eq!(contig.join().unwrap(), first);
+    });
+    assert!(dec.get_sample("missing").is_err());
+    assert!(dec.get_contig("missing", "chr1").is_err());
+}
+
+#[test]
 fn test_get_contig_length() {
     let archive_path = "/tmp/test_contig_length.agc";
 

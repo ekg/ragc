@@ -2,7 +2,7 @@
 //
 // This example demonstrates:
 // - Thread-safe concurrent access to AGC archives
-// - Using clone_for_thread() to create independent readers
+// - Sharing one decompressor between workers
 // - Extracting multiple samples in parallel
 
 use anyhow::Result;
@@ -35,7 +35,10 @@ fn main() -> Result<()> {
     println!("Using {num_threads} threads\n");
 
     // Open the main decompressor
-    let decompressor = Decompressor::open(archive_path, DecompressorConfig::default())?;
+    let decompressor = Arc::new(Decompressor::open(
+        archive_path,
+        DecompressorConfig::default(),
+    )?);
 
     // Get all samples
     let samples = decompressor.list_samples();
@@ -55,10 +58,10 @@ fn main() -> Result<()> {
 
     for thread_id in 0..num_threads {
         let samples_clone = Arc::clone(&samples_arc);
-        let thread_decompressor = decompressor.clone_for_thread()?;
+        let thread_decompressor = Arc::clone(&decompressor);
 
         let handle = thread::spawn(move || {
-            extract_worker(thread_id, thread_decompressor, samples_clone, num_threads)
+            extract_worker(thread_id, &thread_decompressor, samples_clone, num_threads)
         });
 
         handles.push(handle);
@@ -93,7 +96,7 @@ fn main() -> Result<()> {
 /// Worker function that processes samples assigned to this thread
 fn extract_worker(
     thread_id: usize,
-    mut decompressor: Decompressor,
+    decompressor: &Decompressor,
     samples: Arc<Vec<String>>,
     num_threads: usize,
 ) -> Result<(usize, u64)> {
@@ -128,9 +131,6 @@ fn extract_worker(
             }
         }
     }
-
-    // Close this thread's decompressor
-    decompressor.close()?;
 
     Ok((contigs_extracted, bases_extracted))
 }

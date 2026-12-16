@@ -32,10 +32,41 @@ const MIN_NRUN_LEN: u32 = 4;
 const MAX_NO_TRIES: usize = 64;
 const HASHING_STEP: usize = 4; // USE_SPARSE_HT mode
 
+fn key_len(min_match_len: u32) -> u32 {
+    min_match_len - HASHING_STEP as u32 + 1
+}
+
+/// The decoder can read sentinel bytes beyond the end of the actual reference.
+#[derive(Default)]
+pub(crate) struct PaddedReference {
+    data: Contig,
+    original_len: usize,
+}
+
+impl PaddedReference {
+    pub(crate) fn new(data: Contig, min_match_len: u32) -> Self {
+        let mut reference = Self {
+            data,
+            original_len: 0,
+        };
+        reference.pad(key_len(min_match_len) as usize);
+        reference
+    }
+
+    fn pad(&mut self, padding: usize) {
+        self.original_len = self.data.len();
+        self.data.reserve_exact(padding);
+        self.data.resize(self.original_len + padding, 31);
+    }
+
+    pub(crate) fn bases(&self) -> &[u8] {
+        &self.data[..self.original_len]
+    }
+}
+
 /// LZ Diff encoder/decoder (V2 implementation)
 pub struct LZDiff {
-    reference: Vec<u8>,
-    reference_len: usize, // Original length before padding
+    reference: PaddedReference,
     // Linear-probing table for exact coding-cost matching with C++
     ht_lp: Vec<u32>, // stores (i / HASHING_STEP) or u32::MAX for empty
     ht_mask: u64,
@@ -47,7 +78,7 @@ pub struct LZDiff {
 impl LZDiff {
     /// Create a new LZ diff encoder with the given minimum match length
     pub fn new(min_match_len: u32) -> Self {
-        let key_len = min_match_len - (HASHING_STEP as u32) + 1;
+        let key_len = key_len(min_match_len);
         let key_mask = if key_len >= 32 {
             !0u64
         } else {
@@ -55,8 +86,7 @@ impl LZDiff {
         };
 
         LZDiff {
-            reference: Vec::new(),
-            reference_len: 0,
+            reference: PaddedReference::default(),
             ht_lp: Vec::new(),
             ht_mask: 0,
             min_match_len,
@@ -69,18 +99,17 @@ impl LZDiff {
     pub fn prepare(&mut self, reference: &Contig) {
         let debug_lz = crate::env_cache::debug_lz_enabled();
 
-        self.reference = reference.clone();
-        self.reference_len = reference.len(); // Store original length before padding
-                                              // Add padding for key_len
-        self.reference
-            .resize(self.reference.len() + self.key_len as usize, 31);
-
+        let padding = self.key_len as usize;
+        self.reference.data.clear();
+        self.reference.data.reserve(reference.len() + padding);
+        self.reference.data.extend_from_slice(reference);
+        self.reference.pad(padding);
         self.build_index_lp();
 
         if debug_lz {
             eprintln!(
                 "RAGC_LZ_PREPARE: ref_len={} key_len={} ht_lp_size={} ht_mask={:#x}",
-                self.reference_len,
+                self.reference.original_len,
                 self.key_len,
                 self.ht_lp.len(),
                 self.ht_mask
@@ -103,7 +132,7 @@ impl LZDiff {
         let mut no_prev_valid: u32 = 0;
         let mut cnt_mod: u32 = 0;
         let key_len_mod: u32 = self.key_len % (HASHING_STEP as u32);
-        for &c in &self.reference {
+        for &c in &self.reference.data {
             if c < 4 {
                 no_prev_valid += 1;
             } else {
@@ -136,10 +165,10 @@ impl LZDiff {
         self.ht_lp.resize(ht_size as usize, u32::MAX);
 
         // Insert positions with linear probing (sparse step)
-        let ref_len = self.reference.len();
+        let ref_len = self.reference.data.len();
         let mut i = 0usize;
         while i + (self.key_len as usize) < ref_len {
-            if let Some(code) = self.get_code(&self.reference[i..]) {
+            if let Some(code) = self.get_code(&self.reference.data[i..]) {
                 let base = (MurMur64Hash::hash(code) & self.ht_mask) as usize;
                 for j in 0..MAX_NO_TRIES {
                     let idx = (base + j) & (self.ht_mask as usize);
@@ -276,12 +305,12 @@ impl LZDiff {
             found_match = true;
 
             let h_pos = (slot as usize) * HASHING_STEP;
-            if h_pos >= self.reference.len() {
+            if h_pos >= self.reference.data.len() {
                 continue;
             }
 
             // CRITICAL: Verify the k-mer actually matches (not just hash collision)
-            if let Some(ref_kmer_code) = self.get_code(&self.reference[h_pos..]) {
+            if let Some(ref_kmer_code) = self.get_code(&self.reference.data[h_pos..]) {
                 if ref_kmer_code != kmer_code {
                     // Hash collision - this position has a different k-mer
                     if debug_lz && text_pos < 10 && probes < 3 {
@@ -303,7 +332,7 @@ impl LZDiff {
                 continue;
             }
 
-            let ref_ptr = &self.reference[h_pos..];
+            let ref_ptr = &self.reference.data[h_pos..];
             let text_ptr = &target[text_pos..];
             let f_len = Self::matching_length(text_ptr, ref_ptr, max_len);
 
@@ -338,7 +367,7 @@ impl LZDiff {
                 let mut b_len = 0usize;
                 let max_back = no_prev_literals.min(h_pos).min(text_pos);
                 while b_len < max_back {
-                    if target[text_pos - b_len - 1] != self.reference[h_pos - b_len - 1] {
+                    if target[text_pos - b_len - 1] != self.reference.data[h_pos - b_len - 1] {
                         break;
                     }
                     b_len += 1;
@@ -402,10 +431,10 @@ impl LZDiff {
         let mut nrun_count = 0u32;
 
         // Optimization: if target equals reference, return empty
-        if target.len() == self.reference_len
+        if target.len() == self.reference.original_len
             && target
                 .iter()
-                .zip(self.reference.iter())
+                .zip(self.reference.data.iter())
                 .all(|(a, b)| a == b)
         {
             if debug_lz {
@@ -420,7 +449,7 @@ impl LZDiff {
         if debug_lz {
             eprintln!(
                 "RAGC_LZ_START: ref_len={} target_len={} min_match={} ht_lp_size={}",
-                self.reference_len,
+                self.reference.original_len,
                 target.len(),
                 self.min_match_len,
                 self.ht_lp.len()
@@ -494,7 +523,7 @@ impl LZDiff {
                 // Since our match_pos is NOT adjusted yet, we check: match_pos + len_fwd == reference_len
                 let total_len = len_bck + len_fwd;
                 let len_to_encode = if i + (total_len as usize) == text_size
-                    && (match_pos as usize) + (len_fwd as usize) == self.reference_len
+                    && (match_pos as usize) + (len_fwd as usize) == self.reference.original_len
                 {
                     None // Match to end
                 } else {
@@ -522,7 +551,7 @@ impl LZDiff {
                         // Check if literal matches reference at corresponding position
                         let base = c - b'A';
                         let ref_idx = adjusted_match_pos as usize - scan_i;
-                        if base == self.reference[ref_idx] {
+                        if base == self.reference.data[ref_idx] {
                             encoded[enc_idx] = b'!';
                             bang_replacements += 1;
                         }
@@ -599,12 +628,13 @@ impl LZDiff {
             if match_count == 0 && target.len() > 40 {
                 let ref_first: String = self
                     .reference
+                    .data
                     .iter()
                     .take(20)
                     .map(|&b| if b < 4 { (b'A' + b) as char } else { 'N' })
                     .collect();
-                let ref_last: String = self.reference
-                    [self.reference_len.saturating_sub(20)..self.reference_len]
+                let ref_last: String = self.reference.data
+                    [self.reference.original_len.saturating_sub(20)..self.reference.original_len]
                     .iter()
                     .map(|&b| if b < 4 { (b'A' + b) as char } else { 'N' })
                     .collect();
@@ -622,8 +652,8 @@ impl LZDiff {
                     ref_first, ref_last, tgt_first, tgt_last
                 );
                 // Check if target matches reverse of reference (strong orientation mismatch signal)
-                let ref_rc_first: String = self.reference
-                    [self.reference_len.saturating_sub(20)..self.reference_len]
+                let ref_rc_first: String = self.reference.data
+                    [self.reference.original_len.saturating_sub(20)..self.reference.original_len]
                     .iter()
                     .rev()
                     .map(|&b| match b {
@@ -656,6 +686,14 @@ impl LZDiff {
 
     /// Decode encoded sequence using reference
     pub fn decode(&self, encoded: &[u8]) -> Vec<u8> {
+        Self::decode_with_reference(encoded, &self.reference, self.min_match_len)
+    }
+
+    pub(crate) fn decode_with_reference(
+        encoded: &[u8],
+        reference: &PaddedReference,
+        min_match_len: u32,
+    ) -> Contig {
         let debug_decode = crate::env_cache::debug_lz_decode();
         let mut decoded = Vec::new();
         let mut pred_pos = 0usize;
@@ -663,10 +701,10 @@ impl LZDiff {
         let mut op_count = 0;
 
         while i < encoded.len() {
-            if self.is_literal(encoded[i]) {
-                let c = self.decode_literal(encoded[i]);
+            if Self::is_literal(encoded[i]) {
+                let c = Self::decode_literal(encoded[i]);
                 let actual_c = if c == b'!' {
-                    self.reference[pred_pos]
+                    reference.data[pred_pos]
                 } else {
                     c
                 };
@@ -679,7 +717,7 @@ impl LZDiff {
                 i += 1;
                 op_count += 1;
             } else if encoded[i] == N_RUN_STARTER_CODE {
-                let (len, consumed) = self.decode_nrun(&encoded[i..]);
+                let (len, consumed) = Self::decode_nrun(&encoded[i..]);
                 decoded.resize(decoded.len() + len as usize, N_CODE);
                 if debug_decode && op_count < 10 {
                     eprintln!(
@@ -694,18 +732,19 @@ impl LZDiff {
                 op_count += 1;
             } else {
                 // It's a match
-                let (ref_pos, len, consumed) = self.decode_match(&encoded[i..], pred_pos);
+                let (ref_pos, len, consumed) =
+                    Self::decode_match(&encoded[i..], pred_pos, min_match_len);
                 let actual_len = if len == u32::MAX {
                     // Match to end: use original reference length (before padding)
-                    self.reference_len - ref_pos
+                    reference.original_len - ref_pos
                 } else {
                     len as usize
                 };
                 if debug_decode && op_count < 10 {
                     eprintln!("  LZ_DECODE op={}: MATCH ref_pos={} len={} actual_len={} consumed={} pred_pos={} ref_len={} decoded_len_before={}",
-                        op_count, ref_pos, len, actual_len, consumed, pred_pos, self.reference_len, decoded.len());
+                        op_count, ref_pos, len, actual_len, consumed, pred_pos, reference.original_len, decoded.len());
                 }
-                decoded.extend_from_slice(&self.reference[ref_pos..ref_pos + actual_len]);
+                decoded.extend_from_slice(&reference.data[ref_pos..ref_pos + actual_len]);
                 pred_pos = ref_pos + actual_len;
                 i += consumed;
                 op_count += 1;
@@ -717,15 +756,15 @@ impl LZDiff {
                 "  LZ_DECODE: total_ops={} final_decoded_len={} ref_len={}",
                 op_count,
                 decoded.len(),
-                self.reference_len
+                reference.original_len
             );
         }
 
         // Debug: trace when decoded is significantly longer than reference
-        if crate::env_cache::debug_lz_decode_full() && decoded.len() > self.reference_len + 50 {
+        if crate::env_cache::debug_lz_decode_full() && decoded.len() > reference.original_len + 50 {
             eprintln!(
                 "  LZ_DECODE_BLOAT: ref_len={} decoded_len={} encoded_len={}",
-                self.reference_len,
+                reference.original_len,
                 decoded.len(),
                 encoded.len()
             );
@@ -739,12 +778,12 @@ impl LZDiff {
     }
 
     /// Check if byte is a literal
-    fn is_literal(&self, c: u8) -> bool {
+    fn is_literal(c: u8) -> bool {
         (b'A'..=b'A' + 20).contains(&c) || c == b'!'
     }
 
     /// Decode a literal
-    fn decode_literal(&self, c: u8) -> u8 {
+    fn decode_literal(c: u8) -> u8 {
         if c == b'!' {
             b'!'
         } else {
@@ -753,9 +792,9 @@ impl LZDiff {
     }
 
     /// Decode an N-run, returns (length, bytes_consumed)
-    fn decode_nrun(&self, data: &[u8]) -> (u32, usize) {
+    fn decode_nrun(data: &[u8]) -> (u32, usize) {
         let mut i = 1; // Skip starter code
-        let (raw_len, len_bytes) = self.read_int(&data[i..]);
+        let (raw_len, len_bytes) = Self::read_int(&data[i..]);
         i += len_bytes;
         i += 1; // Skip N_CODE suffix
         ((raw_len as u32) + MIN_NRUN_LEN, i)
@@ -763,9 +802,9 @@ impl LZDiff {
 
     /// Decode a match, returns (ref_pos, length, bytes_consumed)
     /// Format: <pos>,<len>. or <pos>. (comma only present when length is specified)
-    fn decode_match(&self, data: &[u8], pred_pos: usize) -> (usize, u32, usize) {
+    fn decode_match(data: &[u8], pred_pos: usize, min_match_len: u32) -> (usize, u32, usize) {
         let mut i = 0;
-        let (raw_pos, pos_bytes) = self.read_int(&data[i..]);
+        let (raw_pos, pos_bytes) = Self::read_int(&data[i..]);
         i += pos_bytes;
 
         let ref_pos = ((pred_pos as i64) + raw_pos) as usize;
@@ -807,10 +846,10 @@ impl LZDiff {
                 panic!("Malformed LZ match encoding: missing length after comma");
             }
 
-            let (raw_len, len_bytes) = self.read_int(&data[i..]);
+            let (raw_len, len_bytes) = Self::read_int(&data[i..]);
             i += len_bytes;
             i += 1; // Skip period
-            (raw_len as u32) + self.min_match_len
+            (raw_len as u32) + min_match_len
         } else {
             eprintln!(
                 "ERROR: decode_match - unexpected character {} at position {}",
@@ -828,7 +867,7 @@ impl LZDiff {
     }
 
     /// Read ASCII decimal integer, returns (value, bytes_consumed)
-    fn read_int(&self, data: &[u8]) -> (i64, usize) {
+    fn read_int(data: &[u8]) -> (i64, usize) {
         let mut i = 0;
         let mut is_neg = false;
 
@@ -857,7 +896,7 @@ impl LZDiff {
     pub fn get_coding_cost_vector(&self, target: &Contig, prefix_costs: bool) -> Vec<u32> {
         let mut v_costs = Vec::with_capacity(target.len());
 
-        if self.reference.is_empty() {
+        if self.reference.data.is_empty() {
             return v_costs;
         }
 
@@ -1075,10 +1114,10 @@ impl LZDiff {
         let text_size = target.len() as u32;
 
         // Quick check for equal sequences
-        if text_size == self.reference_len as u32 {
+        if text_size == self.reference.original_len as u32 {
             if target
                 .iter()
-                .zip(self.reference.iter())
+                .zip(self.reference.data.iter())
                 .all(|(a, b)| a == b)
             {
                 return 0; // Equal sequences
@@ -1144,7 +1183,7 @@ impl LZDiff {
                 // Check if this is a match to end of sequence
                 // C++ AGC: i + len_bck + len_fwd == text_size && match_pos + len_bck + len_fwd == reference.size() - key_len
                 let is_end_match = (i + total_len) == text_size
-                    && (match_pos + total_len) as usize == self.reference_len;
+                    && (match_pos + total_len) as usize == self.reference.original_len;
 
                 if is_end_match {
                     est_cost += self.cost_match_v2(match_pos, u32::MAX, pred_pos);
@@ -1210,5 +1249,21 @@ mod tests {
         };
 
         assert_eq!(target, decoded);
+    }
+
+    #[test]
+    fn test_decode_with_shared_padded_reference() {
+        let reference = PaddedReference::new(vec![0, 1, 2, 3], 18);
+
+        assert_eq!(reference.bases(), [0, 1, 2, 3]);
+        assert_eq!(
+            LZDiff::decode_with_reference(b"1.", &reference, 18),
+            [1, 2, 3]
+        );
+        assert_eq!(
+            LZDiff::decode_with_reference(b"!!!!!", &reference, 18),
+            [0, 1, 2, 3, 31]
+        );
+        assert_eq!(reference.bases(), [0, 1, 2, 3]);
     }
 }
